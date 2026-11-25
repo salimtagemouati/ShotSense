@@ -34,8 +34,9 @@ def build_bundle(directory):
     info = {
         'CFBundleIdentifier': BUNDLE_ID, 'CFBundleName': 'ShotSense',
         'CFBundleExecutable': binary.name, 'CFBundlePackageType': 'APPL',
-        'CFBundleShortVersionString': '0.5.0', 'CFBundleVersion': '9',
+        'CFBundleShortVersionString': '0.6.1', 'CFBundleVersion': '11',
         'LSMinimumSystemVersion': '27.0', 'NSHighResolutionCapable': True,
+        'NSMicrophoneUsageDescription': 'ShotSense includes microphone audio when you enable it for a screen recording.',
         'ShotSensePython': sys.executable,
         'ShotSensePreviewConfig': str(BUILD / 'capture-demo/config.json'),
         'NSPrincipalClass': 'NSApplication', 'CFBundleIconFile': 'AppIcon',

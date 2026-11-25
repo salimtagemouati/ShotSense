@@ -64,6 +64,7 @@ struct BridgeError: LocalizedError {
     var errorDescription: String? { message }
 }
 struct Bridge: Sendable {
+    static let installedLibraryKey = "shotsense.library.useInstalled"
     let python: String
     let root: String
     let config: String
@@ -71,6 +72,7 @@ struct Bridge: Sendable {
     let allowControls: Bool
     let bundled: Bool
     let libraryBase: URL
+    let usesInstalledLibrary: Bool
     init() {
         let args=CommandLine.arguments
         func option(_ name: String) -> String? {
@@ -79,18 +81,22 @@ struct Bridge: Sendable {
         let organizer = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ShotSenseOrganizer.app/Contents/MacOS/ShotSenseOrganizer")
         bundled = Bundle.main.object(forInfoDictionaryKey:"ShotSenseBundledOrganizer") as? Bool == true
         let adjacent = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("capture-demo")
-        if bundled && !FileManager.default.fileExists(atPath: adjacent.path) {
-            libraryBase = FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
-                .appendingPathComponent("local.shotsense.library.staging/Library")
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        usesInstalledLibrary = bundled && option("--config") == nil && !args.contains("--fixture")
+            && UserDefaults.standard.bool(forKey: Self.installedLibraryKey)
+        if usesInstalledLibrary {
+            libraryBase = support.appendingPathComponent("ScreenshotManager", isDirectory: true)
+        } else if bundled && !FileManager.default.fileExists(atPath: adjacent.path) {
+            libraryBase = support.appendingPathComponent("local.shotsense.library.staging/Library")
         } else {
             libraryBase = adjacent
         }
         python=bundled ? organizer.path : Bundle.main.object(forInfoDictionaryKey:"ShotSensePython") as? String ?? "/usr/bin/python3"
         root=Bundle.main.resourceURL!.appendingPathComponent("backend").path
         config=option("--config") ?? libraryBase.appendingPathComponent("config.json").path
-        fixture=args.contains("--fixture") || option("--config")==nil
+        fixture = !usesInstalledLibrary && (args.contains("--fixture") || option("--config") == nil)
         // Staged builds can browse an installed library but never control it by default.
-        allowControls=args.contains("--allow-controls")
+        allowControls = !usesInstalledLibrary && args.contains("--allow-controls")
     }
     func process(_ arguments: [String]) -> Process {
         let p=Process()

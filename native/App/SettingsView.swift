@@ -19,6 +19,7 @@ struct SettingsView: View {
     @AppStorage(CapturePreferences.actionKey) private var captureAction = CaptureAction.preview
     @AppStorage(CapturePreferences.delayKey) private var delay = 0
     @AppStorage(CapturePreferences.cursorKey) private var showCursor = false
+    @AppStorage(CapturePreferences.reviewKey) private var reviewArea = false
     @AppStorage("shotsense.text.keepLineBreaks") private var keepLineBreaks = true
 
     var body: some View {
@@ -137,6 +138,7 @@ struct SettingsView: View {
                     }
                 }
                 Toggle("Include pointer in full-screen captures", isOn: $showCursor)
+                Toggle("Review area before taking a screenshot", isOn: $reviewArea)
             }
             Section("Image Output") {
                 LabeledContent("Library format", value: "PNG · Native resolution")

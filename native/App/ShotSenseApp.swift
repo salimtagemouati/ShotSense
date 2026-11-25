@@ -20,6 +20,13 @@ import AppKit
                 Button("Capture Previous Area") { CaptureWorkspace.shared.capture(.area, reuseArea: true) }
                 Button("Capture Fullscreen") { CaptureWorkspace.shared.capture(.fullscreen) }
                 Button("Capture Window") { CaptureWorkspace.shared.capture(.window) }
+                Button("Scrolling Capture…") { CaptureWorkspace.shared.captureScrolling() }
+                Menu("Recording") {
+                    Button("Record Screen…") { CaptureWorkspace.shared.record(.fullscreen) }
+                    Button("Record Area…") { CaptureWorkspace.shared.record(.area) }
+                    Button("Record Window…") { CaptureWorkspace.shared.record(.window) }
+                    Button("Record Area as GIF…") { CaptureWorkspace.shared.record(.area, format: .gif) }
+                }
                 Divider()
                 Group {
                 Button("Annotate…") {if let item=model.current {Task {await model.edit(item)}}}.keyboardShortcut("e").disabled(model.current?.available != true || model.preparingImage)
@@ -131,6 +138,7 @@ struct LibraryView: View {
                 Label(model.statusTitle,systemImage:model.health?.paused == true ? "pause.circle" : (model.fixtureWorkerRunning || model.health?.service.running == true) ? "checkmark.circle" : "exclamationmark.circle")
                     .font(.callout).fixedSize(horizontal:false,vertical:true)
                 if model.bridge.fixture {Text("Isolated test library").font(.caption).foregroundStyle(.secondary)}
+                else if model.bridge.usesInstalledLibrary {Text("Installed screenshot library").font(.caption).foregroundStyle(.secondary)}
                 else if !model.bridge.allowControls {Text("Staged app · read-only controls").font(.caption).foregroundStyle(.secondary)}
                 if model.bridge.allowControls {
                     Button(model.health?.paused == true ? "Resume Automation" : "Pause Automation") {Task {await model.action(model.health?.paused == true ? "resume" : "pause")}}

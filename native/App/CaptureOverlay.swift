@@ -119,6 +119,7 @@ private final class PreviewPanel: NSPanel {
     @Published private(set) var canRestore = false
     private let panel = PreviewPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
     private var snapshot: CaptureSnapshot?
+    private var recent: [CaptureSnapshot] = []
     private var targetDisplay: CGDirectDisplayID?
     private var presentationDisplay: CGDirectDisplayID?
     private var annotate: ((CaptureSnapshot) -> Void)?
@@ -128,6 +129,7 @@ private final class PreviewPanel: NSPanel {
     private var dragging = false
     private(set) var lastPresentationMilliseconds: Double?
     private var card: PreviewCard? { panel.contentView as? PreviewCard }
+    private var enlarged: LargeCapturePanel?
 
     override init() {
         super.init()
@@ -147,8 +149,15 @@ private final class PreviewPanel: NSPanel {
         timeout?.cancel()
         self.snapshot = snapshot; self.annotate = annotate; suspendedVisible = false; dragging = false
         targetDisplay = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
-        let view = PreviewCard(snapshot: snapshot, owner: self)
-        panel.contentView = view; canRestore = true
+        recent.removeAll { $0.pinKey == snapshot.pinKey }
+        recent.insert(snapshot, at: 0)
+        var remainingBytes = 192 * 1024 * 1024
+        recent = Array(recent.prefix(3).prefix { item in
+            remainingBytes -= item.pngData.count + item.image.bytesPerRow * item.image.height
+            return remainingBytes >= 0 || item.id == snapshot.id
+        })
+        makeCard(for: snapshot)
+        canRestore = true
         lastPresentationMilliseconds = nil
         if visible { present(focused: false) } else { hide() }
         if panel.isVisible, let capturedAtUptime {
@@ -156,6 +165,51 @@ private final class PreviewPanel: NSPanel {
             lastPresentationMilliseconds = max(0, ProcessInfo.processInfo.systemUptime - capturedAtUptime) * 1000
             NSLog("ShotSense capture-to-preview %.2f ms", lastPresentationMilliseconds ?? 0)
         }
+    }
+
+    private func makeCard(for snapshot: CaptureSnapshot) {
+        panel.contentView = PreviewCard(snapshot: snapshot, recent: recent, owner: self)
+    }
+
+    fileprivate func selectRecent(_ snapshot: CaptureSnapshot) {
+        self.snapshot = snapshot
+        makeCard(for: snapshot)
+        lifetime.reset(seconds: dismissalSeconds)
+        layoutChanged()
+        panel.makeFirstResponder(card)
+        scheduleDismissal()
+    }
+
+    fileprivate func enlarge() {
+        guard let snapshot, let screen = panel.screen ?? NSScreen.main else { return }
+        if enlarged?.isVisible == true { enlarged?.close(); return }
+        let view = NSImageView()
+        view.image = NSImage(cgImage: snapshot.image, size: .zero)
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.setAccessibilityLabel("Screenshot, \(snapshot.filename)")
+        let preview: LargeCapturePanel
+        if let enlarged {
+            preview = enlarged
+        } else {
+            preview = LargeCapturePanel(contentRect: .zero, styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+                                        backing: .buffered, defer: true)
+            preview.isReleasedWhenClosed = false
+            preview.isFloatingPanel = true
+            preview.hidesOnDeactivate = false
+            preview.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            preview.sharingType = .none
+            enlarged = preview
+        }
+        preview.title = snapshot.filename
+        preview.contentView = view
+        let available = screen.visibleFrame.insetBy(dx: 40, dy: 40)
+        let ratio = min(available.width / CGFloat(snapshot.image.width),
+                        max(1, available.height - 30) / CGFloat(snapshot.image.height), 1)
+        let width = min(available.width, max(280, CGFloat(snapshot.image.width) * ratio))
+        let height = min(available.height, max(160, CGFloat(snapshot.image.height) * ratio + 30))
+        preview.setFrame(CGRect(x: available.midX - width / 2, y: available.midY - height / 2,
+                                width: width, height: height), display: true)
+        preview.makeKeyAndOrderFront(nil)
     }
 
     private func present(focused: Bool) {
@@ -172,7 +226,7 @@ private final class PreviewPanel: NSPanel {
         panel.orderFrontRegardless()
         if focused {
             panel.makeKey()
-            panel.makeFirstResponder(card?.copyButton)
+            panel.makeFirstResponder(card)
         }
         panel.contentView?.layoutSubtreeIfNeeded()
         panel.display(); CATransaction.flush()
@@ -203,6 +257,7 @@ private final class PreviewPanel: NSPanel {
 
     func suspendForCapture() {
         suspendedVisible = suspendedVisible || panel.isVisible
+        enlarged?.close()
         hide()
     }
     func resumeAfterCapture() {
@@ -241,6 +296,18 @@ private final class PreviewPanel: NSPanel {
     func windowDidResignKey(_ notification: Notification) { card?.refresh(); scheduleDismissal() }
 }
 
+private final class LargeCapturePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override func close() {
+        super.close()
+        contentView = nil
+    }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49 || event.keyCode == 53 { close() }
+        else { super.keyDown(with: event) }
+    }
+}
+
 @MainActor private final class PreviewCard: NSView, NSDraggingSource {
     let snapshot: CaptureSnapshot
     weak var owner: CaptureOverlay?
@@ -249,15 +316,20 @@ private final class PreviewPanel: NSPanel {
     private let pinButton = NSButton()
     private let closeButton = NSButton()
     private let editButton = NSButton()
-    let copyButton = NSButton()
+    private let copyButton = NSButton()
     private let saveButton = NSButton()
-    private var controls: [NSButton] { [pinButton, closeButton, editButton, copyButton, saveButton] }
+    private let enlargeButton = NSButton()
+    private let recent: [CaptureSnapshot]
+    private var thumbnails: [NSButton] = []
+    private var controls: [NSButton] { [copyButton, saveButton, editButton, pinButton, enlargeButton, closeButton] }
     private var tracking: NSTrackingArea?
     private(set) var hovered = false
     private var down: NSPoint?
+    private var swipeDistance: CGFloat = 0
 
-    init(snapshot: CaptureSnapshot, owner: CaptureOverlay) {
+    init(snapshot: CaptureSnapshot, recent: [CaptureSnapshot], owner: CaptureOverlay) {
         self.snapshot = snapshot; self.owner = owner
+        self.recent = recent
         super.init(frame: .zero)
         wantsLayer = true; layer?.cornerCurve = .continuous; layer?.cornerRadius = 14
         layer?.masksToBounds = true; layer?.borderWidth = 1
@@ -269,28 +341,48 @@ private final class PreviewPanel: NSPanel {
         tint.material = .popover
         tint.blendingMode = .withinWindow
         tint.state = .active
-        tint.alphaValue = 0.88
         addSubview(tint)
-        setUp(pinButton, "pin.fill", "Pin to Screen", #selector(pin))
+        setUp(pinButton, "pin", "Pin to Screen", #selector(pin))
         setUp(closeButton, "xmark", "Close Preview", #selector(closePreview))
-        setUp(editButton, "pencil", "Annotate", #selector(edit))
+        setUp(editButton, "pencil.tip", "Annotate", #selector(edit))
         setUp(copyButton, nil, "Copy", #selector(copyShot))
-        setUp(saveButton, nil, "Save", #selector(saveShot))
-        for i in controls.indices { controls[i].nextKeyView = controls[(i+1) % controls.count] }
+        setUp(saveButton, "square.and.arrow.down", "Save", #selector(saveShot))
+        setUp(enlargeButton, "arrow.up.left.and.arrow.down.right", "Enlarge Preview (Space)", #selector(enlarge))
+        if recent.count > 1 {
+            for (index, item) in recent.enumerated() {
+                let button = NSButton(image: NSImage(cgImage: item.image, size: .zero), target: self, action: #selector(switchPreview(_:)))
+                button.imageScaling = .scaleProportionallyUpOrDown
+                button.isBordered = false
+                button.wantsLayer = true
+                button.layer?.cornerRadius = 4
+                button.layer?.masksToBounds = true
+                button.layer?.borderWidth = item.id == snapshot.id ? 2 : 0
+                button.layer?.borderColor = NSColor.controlAccentColor.cgColor
+                button.tag = index
+                button.toolTip = "Recent capture \(index + 1)"
+                button.setAccessibilityLabel("Recent capture \(index + 1), \(item.filename)")
+                addSubview(button)
+                thumbnails.append(button)
+            }
+        }
+        let focusOrder = controls + thumbnails
+        nextKeyView = focusOrder.first
+        for i in focusOrder.indices { focusOrder[i].nextKeyView = focusOrder[(i+1) % focusOrder.count] }
         setAccessibilityElement(false)
         refresh()
     }
     required init?(coder: NSCoder) { nil }
+    override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     private func setUp(_ button: NSButton, _ icon: String?, _ label: String, _ action: Selector) {
-        button.bezelStyle = icon == nil ? .rounded : .circular
+        button.bezelStyle = .rounded
         if let icon {
             button.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
             button.title = ""; button.imagePosition = .imageOnly
         } else { button.title = label; button.font = .systemFont(ofSize: 12, weight: .semibold) }
         button.isBordered = false
         button.wantsLayer = true
-        button.layer?.cornerRadius = icon == nil ? 14 : 16
+        button.layer?.cornerRadius = 6
         button.layer?.cornerCurve = .continuous
         button.controlSize = .regular; button.toolTip = label; button.setAccessibilityLabel(label)
         button.target = self; button.action = action
@@ -302,20 +394,28 @@ private final class PreviewPanel: NSPanel {
             layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
             layer?.borderColor = NSColor.separatorColor.cgColor
             for control in controls {
-                control.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.96).cgColor
+                control.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
                 control.contentTintColor = .labelColor
             }
         }
     }
     override func layout() {
         super.layout()
-        picture.frame = bounds; tint.frame = bounds
-        let inset: CGFloat = 7, target: CGFloat = 32
-        pinButton.frame = CGRect(x: inset, y: bounds.height-target-inset, width: target, height: target)
-        closeButton.frame = CGRect(x: bounds.width-target-inset, y: bounds.height-target-inset, width: target, height: target)
-        editButton.frame = CGRect(x: inset, y: inset, width: target, height: target)
-        copyButton.frame = CGRect(x: bounds.midX-32, y: bounds.midY+3, width: 64, height: 28)
-        saveButton.frame = CGRect(x: bounds.midX-32, y: bounds.midY-31, width: 64, height: 28)
+        let historyHeight: CGFloat = thumbnails.isEmpty ? 0 : 25
+        let controlsHeight: CGFloat = 32
+        picture.frame = CGRect(x: 3, y: controlsHeight + historyHeight, width: max(0, bounds.width - 6),
+                               height: max(0, bounds.height - controlsHeight - historyHeight - 3))
+        tint.frame = CGRect(x: 0, y: 0, width: bounds.width, height: controlsHeight + historyHeight)
+        for (index, thumbnail) in thumbnails.enumerated() {
+            thumbnail.frame = CGRect(x: 8 + CGFloat(index) * 35, y: 4, width: 31, height: 19)
+        }
+        let buttonWidth = max(10, min(28, (bounds.width - 62) / 5))
+        var x: CGFloat = 6
+        for button in controls {
+            let width = button === copyButton ? 45 : buttonWidth
+            button.frame = CGRect(x: x, y: 4 + historyHeight, width: width, height: 24)
+            x += width + 2
+        }
     }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -326,8 +426,7 @@ private final class PreviewPanel: NSPanel {
     }
     func refresh() {
         let reveal = hovered || window?.isKeyWindow == true || NSWorkspace.shared.isVoiceOverEnabled
-        controls.forEach { $0.isHidden = !reveal }
-        tint.isHidden = !reveal
+        controls.forEach { $0.alphaValue = reveal ? 1 : 0.82 }
         owner?.interactionChanged()
     }
     override func mouseEntered(with event: NSEvent) { hovered = true; refresh() }
@@ -337,13 +436,18 @@ private final class PreviewPanel: NSPanel {
         if view === picture || view === tint { return self }
         return view
     }
-    override func mouseDown(with event: NSEvent) { down = event.locationInWindow }
+    override func mouseDown(with event: NSEvent) {
+        window?.makeKey()
+        window?.makeFirstResponder(self)
+        if event.clickCount == 2 { owner?.enlarge() }
+        else { down = event.locationInWindow }
+    }
     override func mouseUp(with event: NSEvent) { down = nil }
     override func mouseDragged(with event: NSEvent) {
         guard let down, hypot(event.locationInWindow.x-down.x, event.locationInWindow.y-down.y) >= 3 else { return }
         self.down = nil
         let item = NSDraggingItem(pasteboardWriter: CaptureOverlayDrag.writer(for: snapshot))
-        item.setDraggingFrame(bounds, contents: picture.image)
+        item.setDraggingFrame(picture.frame, contents: picture.image)
         owner?.dragState(true)
         beginDraggingSession(with: [item], event: event, source: self)
     }
@@ -352,9 +456,27 @@ private final class PreviewPanel: NSPanel {
         owner?.dragEnded(operation)
     }
     override func cancelOperation(_ sender: Any?) { owner?.hide() }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49 && event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+            owner?.enlarge()
+        } else { super.keyDown(with: event) }
+    }
+    override func scrollWheel(with event: NSEvent) {
+        if event.phase == .began { swipeDistance = 0 }
+        if event.hasPreciseScrollingDeltas && abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY),
+           event.momentumPhase.isEmpty {
+            swipeDistance += event.scrollingDeltaX
+            if abs(swipeDistance) >= 48 { swipeDistance = 0; owner?.hide() }
+        }
+        if event.phase == .ended || event.phase == .cancelled { swipeDistance = 0 }
+    }
     @objc private func closePreview() { owner?.hide() }
     @objc private func pin() { owner?.pin() }
     @objc private func edit() { owner?.edit() }
     @objc private func copyShot() { owner?.copyImage() }
     @objc private func saveShot() { owner?.save() }
+    @objc private func enlarge() { owner?.enlarge() }
+    @objc private func switchPreview(_ sender: NSButton) {
+        if let owner, recent.indices.contains(sender.tag) { owner.selectRecent(recent[sender.tag]) }
+    }
 }

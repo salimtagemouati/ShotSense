@@ -23,6 +23,7 @@ enum CapturePreferences {
     static let actionKey = "shotsense.capture.action"
     static let delayKey = "shotsense.capture.delay"
     static let cursorKey = "shotsense.capture.fullscreenCursor"
+    static let reviewKey = "shotsense.capture.reviewArea"
     static let delays = [0, 3, 5, 10]
 
     static func delay(_ value: Int) -> Int {
@@ -179,14 +180,18 @@ final class NativeCaptureEngine {
         picker.cancel()
     }
 
-    func capture(_ mode: NativeCaptureMode, delay: Int = 0, reuseArea: Bool = false, showCursor: Bool = false) async throws -> NativeCaptureFrame {
+    func capture(_ mode: NativeCaptureMode, delay: Int = 0, reuseArea: Bool = false, showCursor: Bool = false,
+                 reviewArea: Bool = false, allowWindowSwitch: Bool = false) async throws -> NativeCaptureFrame {
         guard operation == nil else { throw BridgeError(message: "Finish or cancel the active capture first.") }
         guard CapturePreferences.delays.contains(delay) else { throw BridgeError(message: "Choose a 3, 5, or 10 second timer.") }
         let savedArea = reuseArea ? previousArea : nil
         if reuseArea && (mode != .area || savedArea == nil) {
             throw NativeCaptureError.previousAreaUnavailable("Select an area to start a new capture.")
         }
-        let task = Task { try await perform(mode, delay: delay, savedArea: savedArea, showCursor: showCursor) }
+        let task = Task {
+            try await perform(mode, delay: delay, savedArea: savedArea, showCursor: showCursor,
+                              reviewArea: reviewArea, allowWindowSwitch: allowWindowSwitch)
+        }
         operation = task
         defer { operation = nil }
         return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: {
@@ -195,7 +200,8 @@ final class NativeCaptureEngine {
         })
     }
 
-    private func perform(_ mode: NativeCaptureMode, delay: Int, savedArea: PreviousCaptureArea?, showCursor: Bool) async throws -> NativeCaptureFrame {
+    private func perform(_ mode: NativeCaptureMode, delay: Int, savedArea: PreviousCaptureArea?, showCursor: Bool,
+                         reviewArea: Bool, allowWindowSwitch: Bool) async throws -> NativeCaptureFrame {
         // macOS displays its own consent panel. Only a capture command reaches this path.
         guard authorize() else { throw NativeCaptureError.permissionDenied }
         let current: NSScreen?
@@ -217,7 +223,8 @@ final class NativeCaptureEngine {
         } else if mode == .fullscreen {
             selection = .display(initialID)
         } else {
-            selection = try await picker.select(mode)
+            selection = try await picker.select(mode, confirmation: mode == .area && reviewArea ? "Capture Area" : nil,
+                                                allowWindowSwitch: allowWindowSwitch)
         }
         let selectedAt = ProcessInfo.processInfo.systemUptime
         let front = NSWorkspace.shared.frontmostApplication
@@ -290,7 +297,13 @@ final class NativeCaptureEngine {
                                     scale: scale, rotation: rotation, rect: rect)
             }
         }
+        let capturedMode: NativeCaptureMode
+        switch selection {
+        case .window: capturedMode = .window
+        case .area: capturedMode = .area
+        case .display: capturedMode = .fullscreen
+        }
         return NativeCaptureFrame(image: image, capturedAt: capturedAt, completedAt: completedAt, selectionCompletedAt: selectedAt,
-                                  displayID: displayID, sourceApp: app, attribution: attribution, mode: mode)
+                                  displayID: displayID, sourceApp: app, attribution: attribution, mode: capturedMode)
     }
 }

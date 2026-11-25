@@ -2,7 +2,7 @@ import Carbon
 import SwiftUI
 
 enum CaptureShortcutAction: String, CaseIterable {
-    case area, fullscreen, window, areaCopy, previousArea
+    case area, fullscreen, window, areaCopy, previousArea, scrolling, recordArea, recordScreen, recordGIF
 
     var title: String {
         switch self {
@@ -11,6 +11,10 @@ enum CaptureShortcutAction: String, CaseIterable {
         case .window: return "Capture Window"
         case .areaCopy: return "Capture Area & Copy"
         case .previousArea: return "Capture Previous Area"
+        case .scrolling: return "Scrolling Capture"
+        case .recordArea: return "Record Area"
+        case .recordScreen: return "Record Screen"
+        case .recordGIF: return "Record Area as GIF"
         }
     }
 
@@ -21,6 +25,49 @@ enum CaptureShortcutAction: String, CaseIterable {
         case .window: return 3
         case .areaCopy: return 4
         case .previousArea: return 5
+        case .scrolling: return 6
+        case .recordArea: return 7
+        case .recordScreen: return 8
+        case .recordGIF: return 9
+        }
+    }
+}
+
+enum MacScreenshotShortcut: UInt32, CaseIterable {
+    case screen = 101, copyScreen, area, copyArea, options
+
+    var key: UInt32 {
+        switch self {
+        case .screen, .copyScreen: return UInt32(kVK_ANSI_3)
+        case .area, .copyArea: return UInt32(kVK_ANSI_4)
+        case .options: return UInt32(kVK_ANSI_5)
+        }
+    }
+
+    var modifiers: UInt32 {
+        switch self {
+        case .copyScreen, .copyArea: return UInt32(controlKey | shiftKey | cmdKey)
+        default: return UInt32(shiftKey | cmdKey)
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .screen: return "Save screenshot of display"
+        case .copyScreen: return "Copy screenshot of display"
+        case .area: return "Save selected area or window"
+        case .copyArea: return "Copy selected area or window"
+        case .options: return "Capture and recording options"
+        }
+    }
+
+    var keys: String {
+        switch self {
+        case .screen: return "⇧⌘3"
+        case .copyScreen: return "⌃⇧⌘3"
+        case .area: return "⇧⌘4"
+        case .copyArea: return "⌃⇧⌘4"
+        case .options: return "⇧⌘5"
         }
     }
 }
@@ -28,6 +75,7 @@ enum CaptureShortcutAction: String, CaseIterable {
 @MainActor
 final class CaptureShortcuts: ObservableObject {
     static let shared = CaptureShortcuts()
+    static let macPresetKey = "shotsense.shortcuts.macScreenshotKeys"
     fileprivate static let keyCodes = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
                                        kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12]
     private static let signature: OSType = 0x5368536E // ShSn
@@ -35,16 +83,21 @@ final class CaptureShortcuts: ObservableObject {
     private let defaults: UserDefaults
     private var handler: EventHandlerRef?
     private var registrations: [CaptureShortcutAction: EventHotKeyRef] = [:]
+    private var macRegistrations: [MacScreenshotShortcut: EventHotKeyRef] = [:]
     private var perform: ((CaptureShortcutAction) -> Void)?
+    private var performMacShortcut: ((MacScreenshotShortcut) -> Void)?
     @Published private(set) var selections: [CaptureShortcutAction: Int] = [:]
     @Published private(set) var feedback: [CaptureShortcutAction: String] = [:]
+    @Published private(set) var macPresetActive = false
+    @Published private(set) var macPresetFeedback: String?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
     }
 
-    func start(_ action: @escaping (CaptureShortcutAction) -> Void) {
+    func start(_ macAction: ((MacScreenshotShortcut) -> Void)? = nil, action: @escaping (CaptureShortcutAction) -> Void) {
         perform = action
+        performMacShortcut = macAction
         for mode in CaptureShortcutAction.allCases {
             let saved = defaults.integer(forKey: preference(for: mode))
             if saved != (selections[mode] ?? 0) {
@@ -52,6 +105,51 @@ final class CaptureShortcuts: ObservableObject {
                 if !(0...Self.keyCodes.count).contains(saved) { defaults.set(selections[mode] ?? 0, forKey: preference(for: mode)) }
             }
         }
+        if macAction != nil, defaults.bool(forKey: Self.macPresetKey) { setMacPreset(true) }
+    }
+
+    func setMacPreset(_ enabled: Bool) {
+        macPresetFeedback = nil
+        if enabled == macPresetActive {
+            if !enabled { defaults.set(false, forKey: Self.macPresetKey) }
+            return
+        }
+        guard enabled else {
+            releaseMacPreset()
+            defaults.set(false, forKey: Self.macPresetKey)
+            return
+        }
+        guard performMacShortcut != nil, installHandler() else {
+            macPresetFeedback = "ShotSense could not start its keyboard shortcut handler."
+            return
+        }
+        for shortcut in MacScreenshotShortcut.allCases {
+            guard !Self.systemUses(shortcut.key, modifiers: shortcut.modifiers),
+                  let reference = register(key: shortcut.key, modifiers: shortcut.modifiers, eventID: shortcut.rawValue) else {
+                releaseMacPreset()
+                macPresetFeedback = "\(shortcut.keys) is in use. Release the five matching screenshot shortcuts in System Settings, or resolve the conflicting app shortcut, then try again."
+                NSLog("ShotSense screenshot shortcut preset unavailable: %@", shortcut.keys)
+                return
+            }
+            macRegistrations[shortcut] = reference
+        }
+        macPresetActive = true
+        defaults.set(true, forKey: Self.macPresetKey)
+        NSLog("ShotSense registered all five macOS screenshot shortcuts")
+    }
+
+    private func releaseMacPreset() {
+        for reference in macRegistrations.values { UnregisterEventHotKey(reference) }
+        macRegistrations.removeAll()
+        macPresetActive = false
+    }
+
+    private func register(key: UInt32, modifiers: UInt32, eventID: UInt32) -> EventHotKeyRef? {
+        var reference: EventHotKeyRef?
+        let id = EventHotKeyID(signature: Self.signature, id: eventID)
+        let status = RegisterEventHotKey(key, modifiers, id, GetApplicationEventTarget(),
+                                         OptionBits(kEventHotKeyExclusive), &reference)
+        return status == noErr ? reference : nil
     }
 
     // F1–F12 are physical function keys across keyboard layouts. Command–Option
@@ -68,7 +166,7 @@ final class CaptureShortcuts: ObservableObject {
             }
             if value == selections[mode] { feedback[mode] = nil; return }
             let keyCode = UInt32(Self.keyCodes[value - 1])
-            if Self.systemUses(keyCode) {
+            if Self.systemUses(keyCode, modifiers: Self.modifiers) {
                 feedback[mode] = "macOS uses this shortcut. Choose another."
                 return
             }
@@ -101,7 +199,7 @@ final class CaptureShortcuts: ObservableObject {
         if let previous = registrations.removeValue(forKey: mode) { UnregisterEventHotKey(previous) }
     }
 
-    private static func systemUses(_ keyCode: UInt32) -> Bool {
+    private static func systemUses(_ keyCode: UInt32, modifiers: UInt32) -> Bool {
         var array: Unmanaged<CFArray>?
         guard CopySymbolicHotKeys(&array) == noErr,
               let keys = array?.takeRetainedValue() as? [[String: Any]] else { return false }
@@ -114,10 +212,12 @@ final class CaptureShortcuts: ObservableObject {
 
     func stop() {
         for mode in CaptureShortcutAction.allCases { unregister(mode) }
+        releaseMacPreset()
         if let handler { RemoveEventHandler(handler) }
         handler = nil
         selections.removeAll()
         perform = nil
+        performMacShortcut = nil
     }
 
     private func installHandler() -> Bool {
@@ -129,12 +229,15 @@ final class CaptureShortcuts: ObservableObject {
             let status = GetEventParameter(event, EventParamName(kEventParamDirectObject),
                                            EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size,
                                            nil, &id)
-            guard status == noErr, id.signature == 0x5368536E,
-                  let mode = CaptureShortcutAction.allCases.first(where: { $0.eventID == id.id })
-            else { return OSStatus(eventNotHandledErr) }
+            guard status == noErr, id.signature == 0x5368536E else { return OSStatus(eventNotHandledErr) }
             let manager = Unmanaged<CaptureShortcuts>.fromOpaque(context).takeUnretainedValue()
             Task { @MainActor in
-                if manager.registrations[mode] != nil { manager.perform?(mode) }
+                if let shortcut = MacScreenshotShortcut(rawValue: id.id), manager.macRegistrations[shortcut] != nil {
+                    manager.performMacShortcut?(shortcut)
+                } else if let mode = CaptureShortcutAction.allCases.first(where: { $0.eventID == id.id }),
+                          manager.registrations[mode] != nil {
+                    manager.perform?(mode)
+                }
             }
             return noErr
         }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler) == noErr
@@ -150,9 +253,32 @@ struct CaptureShortcutSettings: View {
         return CaptureShortcutAction.allCases.filter { term.isEmpty || $0.title.localizedCaseInsensitiveContains(term) }
     }
 
-    static func hasMatches(_ query: String) -> Bool { !matching(query).isEmpty }
+    private var macMatches: [MacScreenshotShortcut] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return MacScreenshotShortcut.allCases.filter {
+            term.isEmpty || $0.title.localizedCaseInsensitiveContains(term) || $0.keys.contains(term)
+        }
+    }
+
+    static func hasMatches(_ query: String) -> Bool {
+        !matching(query).isEmpty || MacScreenshotShortcut.allCases.contains {
+            $0.title.localizedCaseInsensitiveContains(query) || $0.keys.contains(query)
+        }
+    }
 
     @ViewBuilder var body: some View {
+        if !macMatches.isEmpty {
+            Section("Mac Screenshot Keys") {
+                Toggle("Use Mac screenshot keys in ShotSense", isOn: Binding(
+                    get: { shortcuts.macPresetActive },
+                    set: { shortcuts.setMacPreset($0) }
+                ))
+                if let error = shortcuts.macPresetFeedback {
+                    Label(error, systemImage: "exclamationmark.circle").font(.caption)
+                }
+                ForEach(macMatches, id: \.self) { LabeledContent($0.title, value: $0.keys) }
+            }
+        }
         let actions = Self.matching(query)
         if !actions.isEmpty {
             Section("Global Capture Shortcuts") {

@@ -96,7 +96,7 @@ final class NativeCapturePicker {
         }
     }
 
-    func select(_ mode: NativeCaptureMode) async throws -> NativeSelection {
+    func select(_ mode: NativeCaptureMode, confirmation: String? = nil, allowWindowSwitch: Bool = false) async throws -> NativeSelection {
         try Task.checkCancellation()
         return try await withCheckedThrowingContinuation { continuation in
             selection = continuation
@@ -106,9 +106,17 @@ final class NativeCapturePicker {
                 guard let id = screen.shotDisplayID else { continue }
                 let p = panel(screen.frame)
                 p.title = mode == .area ? "Select an area" : "Select a window"
-                let v = CaptureSelectionView(frame: NSRect(origin: .zero, size: screen.frame.size), displayID: id, mode: mode)
+                let v = CaptureSelectionView(frame: NSRect(origin: .zero, size: screen.frame.size), displayID: id,
+                                             mode: mode, confirmation: confirmation)
                 v.complete = { [weak self] in self?.finish(.success($0)) }
                 v.cancel = { [weak self] in self?.cancel() }
+                if allowWindowSwitch {
+                    v.switchMode = { [weak self] mode in
+                        for panel in self?.panels ?? [] {
+                            (panel.contentView as? CaptureSelectionView)?.setMode(mode)
+                        }
+                    }
+                }
                 p.contentView = v
                 p.setFrame(screen.frame, display: false)
                 p.orderFrontRegardless()
@@ -147,29 +155,76 @@ private final class CountdownView: NSView {
 
 private final class CaptureSelectionView: NSView {
     let displayID: CGDirectDisplayID
-    let mode: NativeCaptureMode
+    private var mode: NativeCaptureMode
     var complete: ((NativeSelection) -> Void)?
     var cancel: (() -> Void)?
+    var switchMode: ((NativeCaptureMode) -> Void)?
     private var origin: CGPoint?
     private var cursorPoint = CGPoint.zero
     private var target: (id: CGWindowID, rect: CGRect)?
     private var tracking: NSTrackingArea?
     private var hover = false
+    private var confirmedArea: CGRect?
+    private let confirmation: String?
+    private let reviewBar = NSVisualEffectView()
+    private let dimensions = NSTextField(labelWithString: "")
 
-    init(frame: NSRect, displayID: CGDirectDisplayID, mode: NativeCaptureMode) {
+    init(frame: NSRect, displayID: CGDirectDisplayID, mode: NativeCaptureMode, confirmation: String?) {
         self.displayID = displayID
         self.mode = mode
+        self.confirmation = confirmation
         super.init(frame: frame)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel(mode == .area ? "Drag to select an area. Escape cancels." : "Click a window to capture. Escape cancels.")
+        setMode(mode)
+        if let confirmation {
+            reviewBar.material = .popover
+            reviewBar.blendingMode = .behindWindow
+            reviewBar.state = .active
+            reviewBar.wantsLayer = true
+            reviewBar.layer?.cornerRadius = 10
+            reviewBar.layer?.masksToBounds = true
+            dimensions.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            dimensions.alignment = .center
+            dimensions.frame = NSRect(x: 8, y: 13, width: 102, height: 16)
+            let cancelButton = NSButton(title: "Cancel", target: self, action: #selector(cancelSelection))
+            cancelButton.frame = NSRect(x: 113, y: 7, width: 65, height: 28)
+            let useButton = NSButton(title: confirmation, target: self, action: #selector(acceptSelection))
+            useButton.frame = NSRect(x: 181, y: 7, width: 110, height: 28)
+            useButton.bezelColor = .controlAccentColor
+            for view in [dimensions, cancelButton, useButton] { reviewBar.addSubview(view) }
+            reviewBar.isHidden = true
+            addSubview(reviewBar)
+        }
     }
     required init?(coder: NSCoder) { nil }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func cancelOperation(_ sender: Any?) { cancel?() }
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { cancel?() } else { super.keyDown(with: event) }
+        switch event.keyCode {
+        case 53: cancelSelection()
+        case 49 where switchMode != nil && origin == nil: switchMode?(mode == .area ? .window : .area)
+        case 36 where confirmedArea != nil, 76 where confirmedArea != nil: acceptSelection()
+        default: super.keyDown(with: event)
+        }
+    }
+    func setMode(_ mode: NativeCaptureMode) {
+        self.mode = mode
+        confirmedArea = nil
+        reviewBar.isHidden = true
+        target = nil
+        let instruction = mode == .area ? "Drag to select an area." : "Click a window to capture."
+        setAccessibilityLabel(instruction + " Escape cancels.")
+        if let window {
+            window.title = mode == .area ? "Select an area" : "Select a window"
+            window.invalidateCursorRects(for: self)
+            updatePointer(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        }
+    }
+    @objc private func cancelSelection() { cancel?() }
+    @objc private func acceptSelection() {
+        if let confirmedArea { complete?(.area(displayID, confirmedArea)) }
     }
     override func resetCursorRects() { addCursorRect(bounds, cursor: mode == .area ? .crosshair : .pointingHand) }
     override func updateTrackingAreas() {
@@ -204,42 +259,89 @@ private final class CaptureSelectionView: NSView {
     override func mouseEntered(with event: NSEvent) { updatePointer(local(event)) }
     override func mouseExited(with event: NSEvent) { hover = false; target = nil; needsDisplay = true }
     override func mouseMoved(with event: NSEvent) { updatePointer(local(event)) }
-    override func mouseDown(with event: NSEvent) { origin = local(event); updatePointer(local(event)) }
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let point = local(event)
+        if event.clickCount == 2, let confirmedArea, appKitRect(confirmedArea).contains(point) {
+            acceptSelection()
+            return
+        }
+        if let confirmedArea {
+            let rect = appKitRect(confirmedArea)
+            let corners = [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
+                           CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)]
+            if let corner = corners.firstIndex(where: { hypot($0.x - point.x, $0.y - point.y) < 12 }) {
+                origin = corners[3 - corner]
+            } else {
+                origin = point
+            }
+        } else {
+            origin = point
+        }
+        confirmedArea = nil
+        reviewBar.isHidden = true
+        updatePointer(point)
+    }
     override func mouseDragged(with event: NSEvent) { updatePointer(local(event)) }
     override func mouseUp(with event: NSEvent) {
         updatePointer(local(event))
         if mode == .window, let target { complete?(.window(displayID, target.id)); return }
         if mode == .area, let origin {
             let rect = NativeSelection.areaRect(from: origin, to: cursorPoint, in: bounds)
-            if rect.width >= 1 && rect.height >= 1 { complete?(.area(displayID, rect)); return }
+            if rect.width >= 1 && rect.height >= 1 {
+                if confirmation == nil { complete?(.area(displayID, rect)); return }
+                confirmedArea = rect
+                positionReviewBar(for: appKitRect(rect))
+            }
         }
         origin = nil
         needsDisplay = true
+    }
+    private func appKitRect(_ rect: CGRect) -> CGRect {
+        CGRect(x: rect.minX, y: bounds.maxY-rect.maxY, width: rect.width, height: rect.height)
+    }
+    private func positionReviewBar(for rect: CGRect) {
+        let scale = window?.backingScaleFactor ?? 1
+        dimensions.stringValue = "\(Int(rect.width * scale)) × \(Int(rect.height * scale))"
+        let x = min(max(8, rect.midX - 150), max(8, bounds.maxX - 308))
+        let y = rect.minY >= 56 ? rect.minY - 50 : min(bounds.maxY - 50, rect.maxY + 8)
+        reviewBar.frame = CGRect(x: x, y: y, width: 300, height: 42)
+        reviewBar.isHidden = false
     }
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.setFill()
         bounds.fill(using: .copy)
         NSColor.black.withAlphaComponent(0.24).setFill()
         bounds.fill()
-        var hole = target?.rect
+        var hole = target?.rect ?? confirmedArea.map(appKitRect)
         if mode == .area, let origin {
             let rect = NativeSelection.areaRect(from: origin, to: cursorPoint, in: bounds)
-            hole = NSRect(x: rect.minX, y: bounds.maxY-rect.maxY, width: rect.width, height: rect.height)
+            hole = appKitRect(rect)
         }
         if let hole, !hole.isEmpty {
             // A fully transparent region passes pointer events through a borderless window.
             NSColor.black.withAlphaComponent(0.015).setFill()
             hole.fill(using: .copy)
-            NSColor.systemBlue.setStroke()
+            NSColor.controlAccentColor.setStroke()
             let outline = NSBezierPath(rect: hole.insetBy(dx: 1, dy: 1))
             outline.lineWidth = 2
             outline.stroke()
+            if confirmedArea != nil {
+                NSColor.white.setFill()
+                for x in [hole.minX, hole.maxX] {
+                    for y in [hole.minY, hole.maxY] {
+                        NSBezierPath(ovalIn: CGRect(x: x - 4, y: y - 4, width: 8, height: 8)).fill()
+                    }
+                }
+            }
         }
-        guard hover else { return }
+        guard hover, confirmedArea == nil else { return }
         let title: String
         if mode == .area, let hole, !hole.isEmpty {
             let scale = window?.backingScaleFactor ?? 1
             title = "\(Int(hole.width * scale)) × \(Int(hole.height * scale)) px"
+        } else if switchMode != nil {
+            title = mode == .area ? "Drag an area  ·  Space for windows" : "Click a window  ·  Space for area"
         } else { title = mode == .area ? "Drag to capture  ·  Esc to cancel" : "Click a window  ·  Esc to cancel" }
         let attributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 13, weight: .medium)]
         let size = (title as NSString).size(withAttributes: attributes)

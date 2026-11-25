@@ -54,8 +54,8 @@ import AppKit
         let alert = NSAlert()
         alert.alertStyle = .warning
         if decision == .finishExport {
-            alert.messageText = "Finish the export before quitting"
-            alert.informativeText = "A copy is being prepared or saved. Finish or cancel the save, then quit again."
+            alert.messageText = "Finish the capture or export before quitting"
+            alert.informativeText = "Finish or cancel the current capture or save, then quit again."
             alert.addButton(withTitle: "Continue")
         } else {
             alert.messageText = "Quit with screenshot edits open?"
