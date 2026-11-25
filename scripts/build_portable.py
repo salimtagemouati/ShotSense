@@ -1,0 +1,60 @@
+"""Build a separate signed personal staging candidate. Run with the packaging venv's Python."""
+from pathlib import Path
+import importlib.metadata
+import plistlib
+import sysconfig
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import build_app
+
+
+def main():
+    root=build_app.ROOT
+    output=build_app.BUILD/'personal-staging'
+    output.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output,prefix='.package-') as temp:
+        work=Path(temp)
+        app=build_app.build_bundle(work)
+        contents=app/'Contents'
+        helpers=contents/'Helpers'
+        helpers.mkdir()
+        dist=work/'dist'
+        subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--clean','--windowed',
+                        '--onedir','--name','ShotSenseOrganizer','--osx-bundle-identifier',
+                        build_app.BUNDLE_ID+'.organizer','--codesign-identity',build_app.SIGNING_IDENTITY,
+                        '--paths',root,'--workpath',work/'freeze','--distpath',dist,'--specpath',work,
+                        root/'scripts/bundled_backend.py'],cwd=work,check=True)
+        shutil.move(dist/'ShotSenseOrganizer.app',helpers/'ShotSenseOrganizer.app')
+        native=helpers/'screenshot-helper'
+        subprocess.run(['xcrun','swiftc','-O','-parse-as-library',root/'native/Helper.swift','-o',native],check=True)
+        subprocess.run(['codesign','--force','--sign',build_app.SIGNING_IDENTITY,native],check=True)
+        shutil.rmtree(contents/'Resources/backend')
+        # Notices for the CPython/Homebrew runtime used by this build recipe.
+        notices = contents / 'Resources' / 'Licenses'
+        notices.mkdir()
+        shutil.copyfile(Path(sysconfig.get_path('stdlib'))/'LICENSE.txt', notices/'Python.txt')
+        freezer = importlib.metadata.distribution('pyinstaller')
+        license_file = next(path for path in freezer.files if str(path).endswith('/licenses/COPYING.txt'))
+        shutil.copyfile(freezer.locate_file(license_file), notices/'PyInstaller.txt')
+        for formula, files in [('openssl@3', ['LICENSE.txt']), ('mpdecimal', ['COPYRIGHT.txt']), ('xz', ['COPYING', 'COPYING.0BSD'])]:
+            prefix = Path(subprocess.check_output(['brew', '--prefix', formula], text=True).strip())
+            for file in files:
+                shutil.copyfile(prefix/file, notices/f'{formula}-{file}')
+        (notices/'SQLite.txt').write_text('SQLite is in the public domain. https://sqlite.org/copyright.html\n')
+        info=contents/'Info.plist'
+        values=plistlib.loads(info.read_bytes())
+        del values['ShotSensePython'],values['ShotSensePreviewConfig']
+        values['ShotSenseBundledOrganizer']=True
+        info.write_bytes(plistlib.dumps(values))
+        subprocess.run(['codesign','--force','--sign',build_app.SIGNING_IDENTITY,app],check=True)
+        subprocess.run(['codesign','--verify','--strict','--deep',app],check=True)
+        build_app.APP=output/'ShotSense.app'
+        build_app.publish(app)
+        print(build_app.APP)
+
+
+if __name__=='__main__':
+    main()

@@ -1,0 +1,63 @@
+import AppKit
+import Foundation
+
+@main enum OverlayHarness {
+    @MainActor static func main() throws {
+        var frames = 0
+        for display in [CGRect(x: 0, y: 24, width: 1400, height: 830),
+                        CGRect(x: -1920, y: -520, width: 1920, height: 1080),
+                        CGRect(x: 1400, y: 975, width: 960, height: 1350),
+                        CGRect(x: 80, y: 80, width: 160, height: 110)] {
+            for corner in OverlayCorner.allCases {
+                for size in OverlaySize.allCases {
+                    for image in [CGSize(width: 1, height: 4000), CGSize(width: 9000, height: 10),
+                                  CGSize(width: 2940, height: 1912), CGSize(width: 20, height: 20)] {
+                        let rect = OverlayLayout.frame(image: image, visible: display, corner: corner, size: size)
+                        precondition(display.contains(rect) && rect.width > 0 && rect.height > 0)
+                        let right = corner == .topRight || corner == .bottomRight
+                        let top = corner == .topRight || corner == .topLeft
+                        precondition(abs(right ? display.maxX-rect.maxX : display.minX-rect.minX) <= 18)
+                        precondition(abs(top ? display.maxY-rect.maxY : display.minY-rect.minY) <= 18)
+                        frames += 1
+                    }
+                }
+            }
+        }
+        var lifetime = OverlayLifetime()
+        precondition(lifetime.update(seconds: 8, held: false, now: 10) == 8)
+        precondition(lifetime.update(seconds: 8, held: true, now: 12) == nil)
+        precondition(lifetime.update(seconds: 8, held: true, now: 30) == nil)
+        precondition(lifetime.update(seconds: 8, held: false, now: 40) == 6)
+        precondition(lifetime.update(seconds: 8, held: false, now: 47) == 0)
+        precondition(lifetime.update(seconds: 0, held: false, now: 50) == nil)
+        precondition(lifetime.update(seconds: 15, held: false, now: 51) == 15)
+        let context = CGContext(data: nil, width: 16, height: 12, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        let image = context.makeImage()!
+        let data = try CaptureSnapshot.png(image)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let source = dir.appendingPathComponent("source.png")
+        try data.write(to: source)
+        let snapshot = CaptureSnapshot(filename: "sub/source.png", image: image, pngData: data, sourceURL: source)
+        let provider = CaptureOverlayDrag.writer(for: snapshot)
+        let privateBoard = NSPasteboard.withUniqueName()
+        defer { privateBoard.releaseGlobally() }
+        precondition(provider.writableTypes(for: privateBoard).contains(.png))
+        try FileManager.default.moveItem(at: source, to: dir.appendingPathComponent("renamed.png"))
+        precondition((provider.pasteboardPropertyList(forType: .png) as? Data) == data)
+        let delegate = provider.delegate!
+        precondition(delegate.filePromiseProvider(provider, fileNameForType: provider.fileType) == "source.png")
+        let destination = dir.appendingPathComponent("drop.png")
+        var result: Error?
+        delegate.filePromiseProvider(provider, writePromiseTo: destination) { result = $0 }
+        let dropped = try Data(contentsOf: destination)
+        precondition(result == nil && dropped == data)
+        delegate.filePromiseProvider(provider, writePromiseTo: destination) { result = $0 }
+        precondition(result != nil)
+        delegate.filePromiseProvider(provider, writePromiseTo: source) { result = $0 }
+        precondition(result != nil && !FileManager.default.fileExists(atPath: source.path))
+        print("PASS: \(frames) preview placement scenarios, pause/resume/never dismissal, direct PNG delivery after rename, Finder promise bytes, filename, exclusive destination and original protection")
+    }
+}
