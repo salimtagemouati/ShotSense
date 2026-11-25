@@ -142,6 +142,15 @@ struct CaptureSnapshot: Identifiable {
     }
 }
 
+enum ScreenshotClipboard {
+    @MainActor static func writePNG(_ data: Data, to pasteboard: NSPasteboard) -> Bool {
+        let item = NSPasteboardItem()
+        guard item.setData(data, forType: .png) else { return false }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
+    }
+}
+
 enum SnapshotExport {
     /// Writes and syncs a private temporary file, then atomically publishes it without replacement.
     /// The selected original path is also refused even if it was moved/deleted after loading.

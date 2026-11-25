@@ -13,6 +13,7 @@ enum AnnotationMode: Equatable {
     @Published var color:AnnotationColor = .red
     @Published var lineWidth:Double
     @Published var fontSize:Double
+    @Published var stepSize: Double
     @Published var text=""
     @Published var rendering=false
     @Published var error:String?
@@ -21,6 +22,7 @@ enum AnnotationMode: Equatable {
         document=AnnotationDocument(imageSize:CGSize(width:snapshot.image.width,height:snapshot.image.height))
         lineWidth=max(3,min(12,Double(snapshot.image.width)/350))
         fontSize=max(18,min(72,Double(snapshot.image.width)/45))
+        stepSize = max(24, fontSize)
     }
     var selectedMark: AnnotationMark? {
         document.state.marks.first { $0.id == selectedID }
@@ -50,7 +52,7 @@ enum AnnotationMode: Equatable {
 
     func mark(_ tool: AnnotationTool, start: CGPoint, end: CGPoint) -> AnnotationMark {
         AnnotationMark(tool: tool, start: start, end: end, color: color, lineWidth: lineWidth,
-                       text: text, fontSize: tool == .step ? max(24, fontSize) : fontSize, stepNumber: document.nextStep)
+                       text: text, fontSize: tool == .step ? stepSize : fontSize, stepNumber: document.nextStep)
     }
 
     func addAtCenter(_ tool: AnnotationTool) {
@@ -81,22 +83,28 @@ enum AnnotationMode: Equatable {
     func undo() { document.undo() }
     func redo() { document.redo() }
 
+    func exportRevision() -> AnnotationRevision { AnnotationRevision(snapshot, state: document.state) }
+
     nonisolated static func flattened(_ source: CaptureSnapshot, state: AnnotationState) throws -> CaptureSnapshot {
-        let image = try AnnotationRenderer.render(image: source.image, state: state)
-        let name = (source.filename as NSString).deletingPathExtension + "-edited.png"
-        return CaptureSnapshot(filename: name, image: image, pngData: try AnnotationRenderer.png(image), sourceURL: source.sourceURL)
+        try AnnotationRevision(source, state: state).render()
     }
-    func export(copy:Bool) {
-        guard !rendering else {return};rendering=true;error=nil
-        let source = snapshot, state = document.state
+
+    func export(copy: Bool) {
+        guard !rendering else { return }
+        rendering = true
+        error = nil
+        let job = AnnotationExportJob(exportRevision())
         Task {
+            defer { rendering = false }
             do {
-                let output=try await Task.detached(priority:.userInitiated) {
-                    try Self.flattened(source, state: state)
-                }.value
-                rendering=false
-                if copy {QuickActions.shared.copyImage(snapshot:output)} else {QuickActions.shared.saveCopy(snapshot:output)}
-            } catch {rendering=false;self.error=error.localizedDescription}
+                let output = try await job.value()
+                if copy { QuickActions.shared.copyImage(snapshot: output) }
+                else { QuickActions.shared.saveCopy(snapshot: output) }
+            } catch is CancellationError {
+                // A cancelled render never reaches the pasteboard or a save panel.
+            } catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 }
@@ -183,6 +191,7 @@ struct AnnotationEditor: View {
                 .font(.system(size: 13, weight: .medium))
                 .frame(minWidth: 30, minHeight: 28)
                 .padding(.horizontal, showTitle ? 7 : 2)
+                .contentShape(Rectangle())
                 .background(selected ? Color.accentColor.opacity(0.19) : .clear, in: RoundedRectangle(cornerRadius: 7))
                 .overlay {
                     if selected { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.accentColor.opacity(0.55)) }
@@ -264,9 +273,10 @@ struct AnnotationEditor: View {
                 } else {
                     colorPicker($session.color)
                     if tool == .text { TextField("Text to place", text: $session.text) }
-                    if tool.isPlaced {
-                        Stepper("Size: \(Int(session.fontSize)) px", value: $session.fontSize,
-                                in: tool == .step ? 24...180 : 8...180, step: 2)
+                    if tool == .step {
+                        Stepper("Size: \(Int(session.stepSize)) px", value: $session.stepSize, in: 24...180, step: 2)
+                    } else if tool == .text {
+                        Stepper("Size: \(Int(session.fontSize)) px", value: $session.fontSize, in: 8...180, step: 2)
                     } else if tool.usesStroke {
                         Stepper("Width: \(Int(session.lineWidth)) px", value: $session.lineWidth, in: 1...80)
                     }
@@ -306,9 +316,12 @@ struct AnnotationEditor: View {
     private func colorPicker(_ selection: Binding<AnnotationColor>) -> some View {
         Picker("Color", selection: selection) {
             ForEach(AnnotationColor.allCases) { color in
-                Label(color.rawValue.capitalized, systemImage: "circle.fill")
-                    .foregroundStyle(Color(cgColor: color.cgColor()))
-                    .tag(color)
+                Label {
+                    Text(color.rawValue.capitalized)
+                } icon: {
+                    Image(systemName: "circle.fill").foregroundStyle(Color(cgColor: color.cgColor()))
+                }
+                .tag(color)
             }
         }
     }
@@ -671,7 +684,7 @@ private struct AnnotationCanvas: NSViewRepresentable {
     }
 }
 
-/// The same immutable, fully composited PNG backs both pasteboard representations.
+/// Promises the frozen editor revision using a lightweight icon at drag initiation.
 private struct EditorDragHandle: NSViewRepresentable {
     let session: AnnotationEditorModel
     func makeNSView(context: Context) -> DragHandleView { DragHandleView() }
@@ -681,6 +694,7 @@ private struct EditorDragHandle: NSViewRepresentable {
 private final class DragHandleView: NSView, NSDraggingSource {
     weak var session: AnnotationEditorModel?
     private var origin: NSPoint?
+    private var activeJob: AnnotationExportJob?
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         toolTip = "Drag the edited PNG into another app or folder"
@@ -711,14 +725,21 @@ private final class DragHandleView: NSView, NSDraggingSource {
     override func mouseDragged(with event:NSEvent) {
         guard let origin, let session, hypot(event.locationInWindow.x-origin.x,event.locationInWindow.y-origin.y) >= 3 else { return }
         self.origin = nil
-        do {
-            let result = try AnnotationEditorModel.flattened(session.snapshot, state:session.document.state)
-            let item = NSDraggingItem(pasteboardWriter:CaptureOverlayDrag.writer(for:result))
-            let scale = 100 / CGFloat(max(result.image.width,result.image.height))
-            let size = NSSize(width:CGFloat(result.image.width)*scale,height:CGFloat(result.image.height)*scale)
-            item.setDraggingFrame(NSRect(origin:.zero,size:size),contents:NSImage(cgImage:result.image,size:size))
-            beginDraggingSession(with:[item],event:event,source:self)
-        } catch { session.error = error.localizedDescription }
+        guard activeJob == nil else { return }
+        let revision = session.exportRevision()
+        let job = AnnotationExportJob(revision)
+        let item = NSDraggingItem(pasteboardWriter: AnnotationExportDrag.writer(for: revision, job: job))
+        let image = NSImage(systemSymbolName: "photo", accessibilityDescription: "Edited screenshot")
+        item.setDraggingFrame(NSRect(x: 0, y: 0, width: 40, height: 32), contents: image)
+        activeJob = job
+        beginDraggingSession(with: [item], event: event, source: self)
+        job.start()
     }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt point: NSPoint, operation: NSDragOperation) {
+        if !operation.contains(.copy) { activeJob?.cancel() }
+        activeJob = nil
+    }
+
     func draggingSession(_ session:NSDraggingSession, sourceOperationMaskFor context:NSDraggingContext) -> NSDragOperation { .copy }
 }
