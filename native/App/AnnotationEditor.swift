@@ -21,8 +21,9 @@ enum AnnotationMode: Equatable {
         self.snapshot=snapshot
         document=AnnotationDocument(imageSize:CGSize(width:snapshot.image.width,height:snapshot.image.height))
         lineWidth=max(3,min(12,Double(snapshot.image.width)/350))
-        fontSize=max(18,min(72,Double(snapshot.image.width)/45))
-        stepSize = max(24, fontSize)
+        let defaultTextSize = max(18, min(72, Double(snapshot.image.width) / 45))
+        fontSize = defaultTextSize
+        stepSize = max(24, defaultTextSize)
     }
     var selectedMark: AnnotationMark? {
         document.state.marks.first { $0.id == selectedID }

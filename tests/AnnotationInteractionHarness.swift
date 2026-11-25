@@ -1,36 +1,45 @@
 import AppKit
 import SwiftUI
 
-@main struct AnnotationInteractionHarness: App {
-    @StateObject private var session = AnnotationEditorModel(snapshot: makeFixture())
+@main @MainActor final class AnnotationInteractionHarness {
+    private let session = AnnotationEditorModel(snapshot: makeFixture())
 
-    var body: some Scene {
-        WindowGroup("ShotSense Editor QA", id: "editor") {
-            AnnotationEditor(session: session)
-                .preferredColorScheme(CommandLine.arguments.contains("--light") ? .light : .dark)
-                .task {
-                    guard !CommandLine.arguments.contains("--interactive") else { return }
-                    let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
-                    do {
-                        try await runChecks()
-                        try "PASS signed editor window: pointer draw, select, move, resize, keyboard, crop, undo/redo and screenshot evidence"
-                            .write(to: output.appendingPathComponent("result.txt"), atomically: true, encoding: .utf8)
-                    } catch {
-                        try? error.localizedDescription.write(to: output.appendingPathComponent("result.txt"),
-                                                             atomically: true, encoding: .utf8)
-                    }
-                    NSApp.terminate(nil)
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        let harness = AnnotationInteractionHarness()
+        let light = CommandLine.arguments.contains("--light")
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 1080, height: 725),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.title = "ShotSense Editor QA"
+        window.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
+        window.contentView = NSHostingView(rootView: AnnotationEditor(session: harness.session))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        if !CommandLine.arguments.contains("--interactive") {
+            Task {
+                let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+                do {
+                    try await harness.runChecks(in: window)
+                    try "PASS signed editor window: pointer draw, select, move, resize, keyboard, crop, cancel, undo/redo, floating preview restore, pinning and screenshots"
+                        .write(to: output.appendingPathComponent("result.txt"), atomically: true, encoding: .utf8)
+                } catch {
+                    try? error.localizedDescription.write(to: output.appendingPathComponent("result.txt"),
+                                                         atomically: true, encoding: .utf8)
                 }
-        }.defaultSize(width: 1080, height: 725)
+                app.terminate(nil)
+            }
+        }
+        withExtendedLifetime((harness, window)) { app.run() }
     }
 
-    @MainActor private func runChecks() async throws {
+    private func runChecks(in window: NSWindow) async throws {
         func findCanvas(in view: NSView) -> AnnotationCanvasView? {
             view as? AnnotationCanvasView ?? view.subviews.lazy.compactMap { findCanvas(in: $0) }.first
         }
         try await Task.sleep(for: .milliseconds(450))
-        guard let window = NSApp.windows.first(where: { $0.title == "ShotSense Editor QA" }),
-              let content = window.contentView, let canvas = findCanvas(in: content) else {
+        guard let content = window.contentView, let canvas = findCanvas(in: content) else {
             throw BridgeError(message: "The signed fixture did not display the editor canvas.")
         }
         content.layoutSubtreeIfNeeded()
@@ -124,6 +133,11 @@ import SwiftUI
 
         session.use(.crop)
         try await Task.sleep(for: .milliseconds(100))
+        pointer(.leftMouseDown, CGPoint(x: 74.25, y: 84.25))
+        pointer(.leftMouseDragged, CGPoint(x: 1096.75, y: 682.75))
+        press(53)
+        pointer(.leftMouseUp, CGPoint(x: 1096.75, y: 682.75))
+        try check(session.document.state.crop == nil, "Escape must cancel the active crop gesture")
         gesture(CGPoint(x: 74.25, y: 84.25), CGPoint(x: 1096.75, y: 682.75))
         try check(session.document.imageBounds == CGRect(x: 74, y: 84, width: 1023, height: 599), "Crop must match the selected source pixels")
         session.undo()
@@ -132,6 +146,21 @@ import SwiftUI
         try check(session.document.outputSize == CGSize(width: 1023, height: 599), "Crop redo must restore its output geometry")
         try await Task.sleep(for: .milliseconds(120))
         if CommandLine.arguments.contains("--light") { try save("annotation-crop-light.png") }
+
+        let preview = CaptureOverlay.shared
+        preview.show(snapshot: session.snapshot, on: window.screen, capturedAtUptime: nil, visible: false) { _ in }
+        func appeared(_ title: String) -> Bool {
+            NSApp.windows.contains { $0.isVisible && $0.title == title }
+        }
+        try check(preview.canRestore && !appeared("Quick Access Preview"), "A hidden capture must be restorable")
+        preview.restore()
+        try check(appeared("Quick Access Preview"), "Restore must show the floating preview")
+        preview.suspendForCapture()
+        try check(!appeared("Quick Access Preview"), "Capture preparation must hide the preview")
+        preview.resumeAfterCapture()
+        try check(appeared("Quick Access Preview"), "Cancelled capture must restore the prior preview")
+        QuickActions.shared.pin(snapshot: session.snapshot)
+        try check(appeared(session.snapshot.filename), "Pin must present a native floating window")
     }
 
     private static func makeFixture() -> CaptureSnapshot {
