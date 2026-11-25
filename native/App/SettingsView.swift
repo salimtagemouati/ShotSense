@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-private enum SettingsPage: String, CaseIterable, Identifiable {
+enum SettingsPage: String, CaseIterable, Identifiable {
     case general = "General"
     case capture = "Capture"
     case shortcuts = "Shortcuts"
@@ -22,6 +22,11 @@ struct SettingsView: View {
     @AppStorage(CapturePreferences.reviewKey) private var reviewArea = false
     @AppStorage("shotsense.text.keepLineBreaks") private var keepLineBreaks = true
 
+    init(model: LibraryModel, initialPage: SettingsPage = .general) {
+        self.model = model
+        _page = ViewState(initialValue: initialPage)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
@@ -40,6 +45,8 @@ struct SettingsView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
+                .controlSize(.small)
+                .frame(maxWidth: 490)
                 .accessibilityLabel("Settings category")
             }
             .padding(.horizontal, 24)

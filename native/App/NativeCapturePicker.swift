@@ -29,6 +29,7 @@ final class NativeCapturePicker {
     private(set) var dismissedWindowIDs = Set<CGWindowID>()
     private var selection: CheckedContinuation<NativeSelection, Error>?
     private var timer: Task<Void, Never>?
+    private var lensTask: Task<Void, Never>?
     private var delay: CheckedContinuation<Void, Error>?
     private var observer: NSObjectProtocol?
 
@@ -42,6 +43,8 @@ final class NativeCapturePicker {
         delay = nil
         timer?.cancel()
         timer = nil
+        lensTask?.cancel()
+        lensTask = nil
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         dismissedWindowIDs = Set(panels.compactMap { $0.windowNumber > 0 ? CGWindowID($0.windowNumber) : nil })
@@ -123,7 +126,35 @@ final class NativeCapturePicker {
                 if screen == primary { p.makeKey(); p.makeFirstResponder(v) }
                 v.updatePointer(p.mouseLocationOutsideOfEventStream)
             }
-            if panels.isEmpty { finish(.failure(BridgeError(message: "No display is available."))) }
+            if panels.isEmpty {
+                finish(.failure(BridgeError(message: "No display is available.")))
+            } else if (mode == .area || allowWindowSwitch) && CGPreflightScreenCaptureAccess() {
+                startLens()
+            }
+        }
+    }
+
+    private func startLens() {
+        let ownPanels = Set(NSApp.windows.compactMap { window -> CGWindowID? in
+            guard window is NSPanel, window.windowNumber > 0 else { return nil }
+            return CGWindowID(window.windowNumber)
+        })
+        lensTask = Task { [weak self] in
+            guard let sampler = try? await CaptureMagnifier.prepare(excluding: ownPanels) else { return }
+            while !Task.isCancelled, let self {
+                let point = NSEvent.mouseLocation
+                if let panel = self.panels.first(where: { $0.frame.contains(point) }),
+                   let view = panel.contentView as? CaptureSelectionView, view.wantsMagnifier {
+                    let local = CGPoint(x: point.x - panel.frame.minX, y: point.y - panel.frame.minY)
+                    do {
+                        let sample = try await sampler.sample(display: view.displayID, size: view.bounds.size, at: local)
+                        if !Task.isCancelled, view.wantsMagnifier { view.setMagnifier(sample, sampledAt: local) }
+                    } catch {
+                        if Task.isCancelled { return }
+                    }
+                }
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+            }
         }
     }
 }
@@ -153,7 +184,7 @@ private final class CountdownView: NSView {
     func update(_ seconds: Int) { label.stringValue = "Capturing in \(seconds)s" }
 }
 
-private final class CaptureSelectionView: NSView {
+final class CaptureSelectionView: NSView {
     let displayID: CGDirectDisplayID
     private var mode: NativeCaptureMode
     var complete: ((NativeSelection) -> Void)?
@@ -165,6 +196,10 @@ private final class CaptureSelectionView: NSView {
     private var tracking: NSTrackingArea?
     private var hover = false
     private var confirmedArea: CGRect?
+    private var moveBase: CGRect?
+    private var magnifier: CaptureMagnifier.Sample?
+    private var magnifiedPoint: CGPoint?
+    var wantsMagnifier: Bool { mode == .area && confirmedArea == nil && hover }
     private let confirmation: String?
     private let reviewBar = NSVisualEffectView()
     private let dimensions = NSTextField(labelWithString: "")
@@ -172,6 +207,10 @@ private final class CaptureSelectionView: NSView {
     init(frame: NSRect, displayID: CGDirectDisplayID, mode: NativeCaptureMode, confirmation: String?) {
         self.displayID = displayID
         self.mode = mode
+        origin = nil
+        moveBase = nil
+        magnifier = nil
+        magnifiedPoint = nil
         self.confirmation = confirmation
         super.init(frame: frame)
         setAccessibilityElement(true)
@@ -262,6 +301,7 @@ private final class CaptureSelectionView: NSView {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let point = local(event)
+        moveBase = nil
         if event.clickCount == 2, let confirmedArea, appKitRect(confirmedArea).contains(point) {
             acceptSelection()
             return
@@ -274,6 +314,7 @@ private final class CaptureSelectionView: NSView {
                 origin = corners[3 - corner]
             } else {
                 origin = point
+                if rect.contains(point) { moveBase = rect }
             }
         } else {
             origin = point
@@ -286,8 +327,7 @@ private final class CaptureSelectionView: NSView {
     override func mouseUp(with event: NSEvent) {
         updatePointer(local(event))
         if mode == .window, let target { complete?(.window(displayID, target.id)); return }
-        if mode == .area, let origin {
-            let rect = NativeSelection.areaRect(from: origin, to: cursorPoint, in: bounds)
+        if mode == .area, let rect = draftArea() {
             if rect.width >= 1 && rect.height >= 1 {
                 if confirmation == nil { complete?(.area(displayID, rect)); return }
                 confirmedArea = rect
@@ -295,6 +335,23 @@ private final class CaptureSelectionView: NSView {
             }
         }
         origin = nil
+        moveBase = nil
+        needsDisplay = true
+    }
+    private func draftArea() -> CGRect? {
+        guard let origin else { return nil }
+        guard let base = moveBase else {
+            return NativeSelection.areaRect(from: origin, to: cursorPoint, in: bounds)
+        }
+        let x = max(bounds.minX, min(bounds.maxX - base.width, base.minX + cursorPoint.x - origin.x))
+        let y = max(bounds.minY, min(bounds.maxY - base.height, base.minY + cursorPoint.y - origin.y))
+        return NativeSelection.areaRect(from: CGPoint(x: x, y: y), to: CGPoint(x: x+base.width, y: y+base.height),
+                                        in: bounds)
+    }
+
+    func setMagnifier(_ sample: CaptureMagnifier.Sample?, sampledAt point: CGPoint) {
+        magnifier = sample
+        magnifiedPoint = point
         needsDisplay = true
     }
     private func appKitRect(_ rect: CGRect) -> CGRect {
@@ -311,22 +368,21 @@ private final class CaptureSelectionView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.setFill()
         bounds.fill(using: .copy)
-        NSColor.black.withAlphaComponent(0.24).setFill()
+        NSColor.black.withAlphaComponent(0.32).setFill()
         bounds.fill()
         var hole = target?.rect ?? confirmedArea.map(appKitRect)
-        if mode == .area, let origin {
-            let rect = NativeSelection.areaRect(from: origin, to: cursorPoint, in: bounds)
+        if mode == .area, let rect = draftArea() {
             hole = appKitRect(rect)
         }
         if let hole, !hole.isEmpty {
             // A fully transparent region passes pointer events through a borderless window.
             NSColor.black.withAlphaComponent(0.015).setFill()
             hole.fill(using: .copy)
-            NSColor.controlAccentColor.setStroke()
+            NSColor(calibratedRed: 0.35, green: 0.68, blue: 1, alpha: 1).setStroke()
             let outline = NSBezierPath(rect: hole.insetBy(dx: 1, dy: 1))
             outline.lineWidth = 2
             outline.stroke()
-            if confirmedArea != nil {
+            if confirmedArea != nil || origin != nil && mode == .area {
                 NSColor.white.setFill()
                 for x in [hole.minX, hole.maxX] {
                     for y in [hole.minY, hole.maxY] {
@@ -336,19 +392,65 @@ private final class CaptureSelectionView: NSView {
             }
         }
         guard hover, confirmedArea == nil else { return }
+        if mode == .area {
+            drawCrosshair()
+            if let magnifier, let point = magnifiedPoint, hypot(point.x - cursorPoint.x, point.y - cursorPoint.y) < 48 {
+                drawMagnifier(magnifier)
+            }
+        }
         let title: String
-        if mode == .area, let hole, !hole.isEmpty {
+        if let hole, !hole.isEmpty {
             let scale = window?.backingScaleFactor ?? 1
             title = "\(Int(hole.width * scale)) × \(Int(hole.height * scale)) px"
         } else if switchMode != nil {
             title = mode == .area ? "Drag an area  ·  Space for windows" : "Click a window  ·  Space for area"
         } else { title = mode == .area ? "Drag to capture  ·  Esc to cancel" : "Click a window  ·  Esc to cancel" }
-        let attributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.white, .font: NSFont.systemFont(ofSize: 13, weight: .medium)]
+        let attributes: [NSAttributedString.Key: Any] = [.foregroundColor: NSColor.white, .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)]
         let size = (title as NSString).size(withAttributes: attributes)
         let label = CGRect(x: min(max(4,cursorPoint.x+18), bounds.maxX-size.width-24),
                            y: min(max(4,cursorPoint.y-40), bounds.maxY-32), width: size.width+20, height: 30)
         NSColor(white: 0.09, alpha: 0.94).setFill()
         NSBezierPath(roundedRect: label, xRadius: 9, yRadius: 9).fill()
         (title as NSString).draw(at: CGPoint(x: label.minX+10, y: label.midY-size.height/2), withAttributes: attributes)
+    }
+
+    private func drawCrosshair() {
+        let path = NSBezierPath()
+        path.move(to: CGPoint(x: bounds.minX, y: cursorPoint.y))
+        path.line(to: CGPoint(x: bounds.maxX, y: cursorPoint.y))
+        path.move(to: CGPoint(x: cursorPoint.x, y: bounds.minY))
+        path.line(to: CGPoint(x: cursorPoint.x, y: bounds.maxY))
+        NSColor.white.withAlphaComponent(0.22).setStroke()
+        path.lineWidth = 1 / (window?.backingScaleFactor ?? 1)
+        path.stroke()
+    }
+
+    private func drawMagnifier(_ sample: CaptureMagnifier.Sample) {
+        let side: CGFloat = 104
+        let x = cursorPoint.x + side + 24 < bounds.maxX ? cursorPoint.x + 17 : cursorPoint.x - side - 17
+        let y = cursorPoint.y + side + 20 < bounds.maxY ? cursorPoint.y + 14 : cursorPoint.y - side - 44
+        let lens = CGRect(x: max(6, x), y: max(6, y), width: side, height: side)
+        let border = NSBezierPath(roundedRect: lens, xRadius: 10, yRadius: 10)
+        NSColor(calibratedWhite: 0.07, alpha: 0.96).setFill()
+        border.fill()
+        let imageRect = lens.insetBy(dx: 5, dy: 5)
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.saveGState()
+        NSBezierPath(roundedRect: imageRect, xRadius: 6, yRadius: 6).addClip()
+        context.interpolationQuality = .none
+        context.draw(sample.image, in: imageRect)
+        let cell = CGSize(width: imageRect.width / CGFloat(sample.image.width),
+                          height: imageRect.height / CGFloat(sample.image.height))
+        let pixel = CGRect(x: imageRect.minX + sample.focusPixel.x * cell.width,
+                           y: imageRect.maxY - (sample.focusPixel.y + 1) * cell.height,
+                           width: cell.width, height: cell.height)
+        context.setStrokeColor(NSColor.black.cgColor)
+        context.stroke(pixel.insetBy(dx: -1, dy: -1), width: 2)
+        context.setStrokeColor(NSColor.white.cgColor)
+        context.stroke(pixel, width: 1)
+        context.restoreGState()
+        NSColor.white.withAlphaComponent(0.35).setStroke()
+        border.lineWidth = 1
+        border.stroke()
     }
 }

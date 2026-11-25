@@ -200,7 +200,7 @@ import Combine
             }
             do {
                 let frame = try await engine.capture(mode, delay: seconds, reuseArea: reuseArea, showCursor: showCursor,
-                                                     reviewArea: reviewArea, allowWindowSwitch: allowWindowSwitch)
+                                                     reviewArea: reviewArea, allowWindowSwitch: allowWindowSwitch || mode == .area)
                 if let folder {
                     try await publish(frame, in: folder, action: afterCapture, model: model)
                 } else {
@@ -370,6 +370,12 @@ import Combine
             add(title, symbol, to: menu) { self.capture(mode) }
         }
         let copyArea = add("Capture Area & Copy", "doc.on.doc", to: menu) { self.capture(.area, action: .copy) }
+        let copyDisplayOnly = add("Copy Display to Clipboard", "display", to: menu) {
+            self.capture(.fullscreen, clipboardOnly: true, forceNoDelay: true)
+        }
+        let copyAreaOnly = add("Copy Selection to Clipboard", "selection.pin.in.out", to: menu) {
+            self.capture(.area, clipboardOnly: true, allowWindowSwitch: true, forceNoDelay: true)
+        }
         let previousArea = add("Capture Previous Area", "arrow.counterclockwise", to: menu) { self.capture(.area, reuseArea: true) }
         let scrolling = add("Scrolling Capture…", "scroll", to: menu) { self.captureScrolling() }
         let recording = NSMenu()
@@ -395,6 +401,24 @@ import Combine
         let restore = add("Restore Last Preview","rectangle.on.rectangle",to:menu) { CaptureOverlay.shared.restore() }
         menuUpdates.append {
             for item in captureItems { item.isEnabled = !self.busy }
+            self.captureEquivalent(captureItems[0], action: .area, preset: .area)
+            self.captureEquivalent(captureItems[1], action: .fullscreen, preset: .screen)
+            self.captureEquivalent(captureItems[2], action: .window)
+            let systemKeys = CaptureShortcuts.shared.macPresetActive
+            captureItems[2].title = systemKeys && captureItems[2].keyEquivalent.isEmpty
+                ? "Capture Window  ·  ⇧⌘4, then Space" : "Capture Window"
+            for item in [copyAreaOnly, copyDisplayOnly] {
+                item.isHidden = !systemKeys
+                item.isEnabled = !self.busy
+            }
+            self.captureEquivalent(copyDisplayOnly, preset: .copyScreen)
+            self.captureEquivalent(copyAreaOnly, preset: .copyArea)
+            self.captureEquivalent(copyArea, action: .areaCopy)
+            self.captureEquivalent(previousArea, action: .previousArea)
+            self.captureEquivalent(scrolling, action: .scrolling)
+            self.captureEquivalent(recordItems[0], action: .recordScreen)
+            self.captureEquivalent(recordItems[1], action: .recordArea)
+            self.captureEquivalent(gif, action: .recordGIF)
             copyArea.isEnabled = !self.busy
             previousArea.isEnabled = self.engine.hasPreviousArea && !self.busy
             scrolling.isEnabled = !self.busy
@@ -454,6 +478,22 @@ import Combine
         }
         add("Automation","gearshape.2",to:menu) {}.submenu = automation
         add("Quit ShotSense",nil,to:menu,key:"q") { NSApp.terminate(nil) }
+    }
+
+    private func captureEquivalent(_ item: NSMenuItem, action: CaptureShortcutAction? = nil,
+                                   preset: MacScreenshotShortcut? = nil) {
+        let shortcuts = CaptureShortcuts.shared
+        if let preset, shortcuts.macPresetActive {
+            item.keyEquivalent = String(preset.keys.suffix(1))
+            item.keyEquivalentModifierMask = [.command, .shift]
+            if preset == .copyArea || preset == .copyScreen { item.keyEquivalentModifierMask.insert(.control) }
+        } else if let action, let key = shortcuts.selections[action], key > 0,
+                  let scalar = UnicodeScalar(NSF1FunctionKey + key - 1) {
+            item.keyEquivalent = String(scalar)
+            item.keyEquivalentModifierMask = [.command, .option]
+        } else {
+            item.keyEquivalent = ""
+        }
     }
 
     @discardableResult private func add(_ title:String, _ symbol:String?, to menu:NSMenu, key:String = "", action:@escaping () -> Void) -> CaptureMenuItem {

@@ -10,6 +10,8 @@ import SwiftUI
                 let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
                 try await recordQuickAccess(in: output)
                 try await recordSettings(in: output)
+                try await recordPicker(in: output)
+                try await verifyLiveMagnifier()
                 exit(0)
             } catch {
                 fputs("FAIL: \(error.localizedDescription)\n", stderr)
@@ -94,5 +96,122 @@ import SwiftUI
         defer { window.orderOut(nil) }
         try await Task.sleep(for: .milliseconds(200))
         try save(settings, to: output.appendingPathComponent("shotsense-settings.png"))
+        let shortcuts = NSHostingView(rootView: SettingsView(model: LibraryModel(), initialPage: .shortcuts)
+                                      .preferredColorScheme(.dark))
+        window.contentView = shortcuts
+        try await Task.sleep(for: .milliseconds(200))
+        func scrollView(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView, let document = scroll.documentView,
+               document.frame.height > scroll.contentView.bounds.height + 1 { return scroll }
+            return view.subviews.lazy.compactMap(scrollView).first
+        }
+        guard let scroll = scrollView(shortcuts), let document = scroll.documentView else {
+            throw BridgeError(message: "The Settings shortcut rows did not get a scrollable area.")
+        }
+        let initial = scroll.contentView.bounds.origin
+        let maximum = document.frame.height - scroll.contentView.bounds.height
+        let y = document.isFlipped ? maximum : 0
+        scroll.contentView.scroll(to: CGPoint(x: initial.x, y: y))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        guard scroll.contentView.bounds.origin != initial else {
+            throw BridgeError(message: "The Settings shortcut form could not reach the last rows.")
+        }
+        try save(shortcuts, to: output.appendingPathComponent("shotsense-shortcuts-scrolled.png"))
+        print("PASS: Settings shortcut content scrolls through the final rows")
+    }
+
+    @MainActor static func recordPicker(in output: URL) async throws {
+        let frame = CGRect(x: 0, y: 0, width: 800, height: 500)
+        let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        let view = CaptureSelectionView(frame: frame, displayID: 0, mode: .area, confirmation: "Capture Area")
+        window.contentView = view
+        let screenshot = try fixture(2)
+        let lens = screenshot.image.cropping(to: CGRect(x: 56, y: 120, width: 17, height: 17))!
+        let now = ProcessInfo.processInfo.systemUptime
+        var selectedRect: CGRect?
+        var cancelled = false
+        view.complete = { selection in
+            if case .area(_, let rect) = selection { selectedRect = rect }
+        }
+        view.cancel = { cancelled = true }
+        view.switchMode = { [weak view] mode in view?.setMode(mode) }
+        func pointer(_ state: NSEvent.EventType, _ x: CGFloat, _ y: CGFloat) -> NSEvent {
+            NSEvent.mouseEvent(with: state, location: CGPoint(x: x, y: y), modifierFlags: [], timestamp: now,
+                               windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                               clickCount: 1, pressure: 1)!
+        }
+        func key(_ keyCode: UInt16, _ character: String) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: now,
+                             windowNumber: window.windowNumber, context: nil, characters: character,
+                             charactersIgnoringModifiers: character, isARepeat: false, keyCode: keyCode)!
+        }
+        view.keyDown(with: key(49, " "))
+        guard window.title == "Select a window" else { throw BridgeError(message: "Space did not switch to window capture.") }
+        view.keyDown(with: key(49, " "))
+        view.mouseDown(with: pointer(.leftMouseDown, 130, 110))
+        view.mouseDragged(with: pointer(.leftMouseDragged, 500, 335))
+        view.setMagnifier(.init(image: lens, focusPixel: CGPoint(x: 8, y: 8)), sampledAt: CGPoint(x: 500, y: 335))
+        try compositePicker(view, background: screenshot.image, to: output.appendingPathComponent("shotsense-selection.png"))
+        view.mouseUp(with: pointer(.leftMouseUp, 500, 335))
+        view.mouseDown(with: pointer(.leftMouseDown, 500, 335))
+        view.mouseDragged(with: pointer(.leftMouseDragged, 580, 380))
+        view.mouseUp(with: pointer(.leftMouseUp, 580, 380))
+        view.mouseDown(with: pointer(.leftMouseDown, 310, 220))
+        view.mouseDragged(with: pointer(.leftMouseDragged, 332, 237))
+        view.mouseUp(with: pointer(.leftMouseUp, 332, 237))
+        view.keyDown(with: key(36, "\\r"))
+        guard selectedRect == CGRect(x: 152, y: 103, width: 450, height: 270) else {
+            throw BridgeError(message: "Resize and move produced \(String(describing: selectedRect)).")
+        }
+        view.keyDown(with: key(53, "\\u{1b}"))
+        guard cancelled else { throw BridgeError(message: "Escape did not cancel.") }
+        print("PASS: picker Space toggle, live dimensions render, corner resizing, moving and Escape")
+    }
+
+    @MainActor static func compositePicker(_ view: NSView, background: CGImage, to output: URL) throws {
+        guard let overlay = view.bitmapImageRepForCachingDisplay(in: view.bounds),
+              let color = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: background.width, height: background.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: color, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw BridgeError(message: "The selection fixture could not be rendered.")
+        }
+        view.cacheDisplay(in: view.bounds, to: overlay)
+        guard let image = overlay.cgImage else { throw BridgeError(message: "Missing picker render.") }
+        context.draw(background, in: view.bounds)
+        context.draw(image, in: view.bounds)
+        let bitmap = NSBitmapImageRep(cgImage: context.makeImage()!)
+        try bitmap.representation(using: .png, properties: [:])!.write(to: output)
+    }
+
+    @MainActor static func verifyLiveMagnifier() async throws {
+        guard CGPreflightScreenCaptureAccess(), let screen = NSScreen.main, let id = screen.shotDisplayID else {
+            print("SKIP: live magnifier requires existing screen capture access")
+            return
+        }
+        let viewport = CGRect(x: screen.visibleFrame.midX - 160, y: screen.visibleFrame.midY - 120,
+                              width: 320, height: 240)
+        let fixture = NSWindow(contentRect: viewport, styleMask: [.borderless], backing: .buffered, defer: false)
+        fixture.backgroundColor = .systemBlue
+        fixture.level = .statusBar
+        fixture.orderFrontRegardless()
+        let blocker = NSPanel(contentRect: viewport, styleMask: [.borderless, .nonactivatingPanel],
+                              backing: .buffered, defer: false)
+        blocker.backgroundColor = .systemRed
+        blocker.level = .screenSaver
+        blocker.orderFrontRegardless()
+        defer { blocker.orderOut(nil); fixture.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(300))
+        let sampler = try await CaptureMagnifier.prepare(excluding: [CGWindowID(blocker.windowNumber)])
+        let point = CGPoint(x: viewport.midX - screen.frame.minX, y: viewport.midY - screen.frame.minY)
+        guard let sample = try await sampler.sample(display: id, size: screen.frame.size, at: point),
+              sample.image.width == 17 && sample.image.height == 17 else {
+            throw BridgeError(message: "ScreenCaptureKit did not return the magnifier’s native pixel sample.")
+        }
+        let bitmap = NSBitmapImageRep(cgImage: sample.image)
+        guard let color = bitmap.colorAt(x: 8, y: 8)?.usingColorSpace(.deviceRGB),
+              color.blueComponent > color.redComponent + 0.3 else {
+            throw BridgeError(message: "The magnifier did not see the fixture below its excluded panel.")
+        }
+        print("PASS: live 17 × 17 screen pixels with the picker panel excluded")
     }
 }
