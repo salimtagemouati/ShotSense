@@ -1,10 +1,15 @@
 import SwiftUI
 import AppKit
 
+enum AnnotationMode: Equatable {
+    case select, crop, draw(AnnotationTool)
+}
+
 @MainActor final class AnnotationEditorModel: ObservableObject, Identifiable {
     let snapshot:CaptureSnapshot
     @Published var document:AnnotationDocument
-    @Published var tool:AnnotationTool = .arrow
+    @Published private(set) var mode: AnnotationMode = .draw(.arrow)
+    @Published private(set) var selectedID: UUID?
     @Published var color:AnnotationColor = .red
     @Published var lineWidth:Double
     @Published var fontSize:Double
@@ -17,20 +22,65 @@ import AppKit
         lineWidth=max(3,min(12,Double(snapshot.image.width)/350))
         fontSize=max(18,min(72,Double(snapshot.image.width)/45))
     }
-    var hint:String {
-        switch tool {
-        case .text:return "Type your text, then click on the image to place it."
-        case .redact:return "Drag over sensitive content. Solid black pixels are applied last in the exported PNG."
-        default:return "Drag on the image to add \(tool == .arrow ? "an arrow" : "a \(tool.title.lowercased())")."
+    var selectedMark: AnnotationMark? {
+        document.state.marks.first { $0.id == selectedID }
+    }
+
+    var hint: String {
+        switch mode {
+        case .select:
+            return selectedMark == nil ? "Click an annotation to select it." : "Drag to move · Handles resize · Arrow keys nudge · Delete removes"
+        case .crop: return "Drag to keep a region. Use Undo or Reset Crop to bring back the rest."
+        case .draw(.text): return "Enter text in the inspector, then click to place it."
+        case .draw(.step): return "Click to place step \(document.nextStep)."
+        case .draw(.redact): return "Drag over sensitive content to cover it with solid black pixels."
+        case .draw(let tool): return "Drag on the image to add \(tool == .arrow ? "an arrow" : "a \(tool.title.lowercased())")."
         }
     }
-    func mark(start:CGPoint,end:CGPoint) -> AnnotationMark {
-        AnnotationMark(tool:tool,start:start,end:end,color:color,lineWidth:lineWidth,text:text,fontSize:fontSize)
+
+    func use(_ mode: AnnotationMode) {
+        self.mode = mode
+        if mode != .select { selectedID = nil }
     }
-    func addAtCenter() {
-        let s=document.imageSize
-        document.add(mark(start:CGPoint(x:s.width*0.3,y:s.height*0.38),end:CGPoint(x:s.width*0.7,y:s.height*0.62)))
+
+    func select(_ id: UUID?) {
+        mode = .select
+        selectedID = id
     }
+
+    func mark(_ tool: AnnotationTool, start: CGPoint, end: CGPoint) -> AnnotationMark {
+        AnnotationMark(tool: tool, start: start, end: end, color: color, lineWidth: lineWidth,
+                       text: text, fontSize: tool == .step ? max(24, fontSize) : fontSize, stepNumber: document.nextStep)
+    }
+
+    func addAtCenter(_ tool: AnnotationTool) {
+        let box = document.imageBounds
+        let start = CGPoint(x: box.minX + box.width * 0.3, y: box.minY + box.height * 0.38)
+        let end = CGPoint(x: box.minX + box.width * 0.7, y: box.minY + box.height * 0.62)
+        let center = CGPoint(x: box.midX, y: box.midY)
+        document.add(mark(tool, start: tool.isPlaced ? center : start, end: tool.isPlaced ? center : end))
+    }
+
+    func deleteSelection() {
+        guard let selectedMark else { return }
+        document.remove(selectedMark.id)
+        selectedID = nil
+    }
+
+    func editSelection(_ edit: (inout AnnotationMark) -> Void) {
+        guard var mark = selectedMark else { return }
+        edit(&mark)
+        document.replace(mark)
+    }
+
+    func moveSelection(dx: CGFloat, dy: CGFloat) {
+        guard let mark = selectedMark else { return }
+        document.replace(AnnotationGeometry.move(mark, by: CGSize(width: dx, height: dy), in: document.imageSize))
+    }
+
+    func undo() { document.undo() }
+    func redo() { document.redo() }
+
     nonisolated static func flattened(_ source: CaptureSnapshot, state: AnnotationState) throws -> CaptureSnapshot {
         let image = try AnnotationRenderer.render(image: source.image, state: state)
         let name = (source.filename as NSString).deletingPathExtension + "-edited.png"
@@ -58,42 +108,31 @@ struct AnnotationEditor: View {
         VStack(spacing:0) {
             header
             Divider()
-            HStack(spacing:4) {
-                ForEach(AnnotationTool.allCases) {tool in
-                    Button {session.tool=tool} label: {
-                        Label(tool.title,systemImage:tool.symbol).padding(.horizontal,7).padding(.vertical,6)
-                    }
-                    .buttonStyle(.borderless)
-                    .background(session.tool==tool ? Color.accentColor.opacity(0.16) : Color.clear,in:RoundedRectangle(cornerRadius:7))
-                    .foregroundStyle(session.tool==tool ? Color.accentColor : Color.primary)
-                    .accessibilityAddTraits(session.tool==tool ? .isSelected : [])
-                    .help(tool == .redact ? "Cover sensitive content with opaque black pixels" : "Add \(tool.title.lowercased())")
-                }
-                Spacer(minLength:4)
-                Button {session.document.undo()} label:{Image(systemName:"arrow.uturn.backward")}.help("Undo (⌘Z)").accessibilityLabel("Undo annotation").keyboardShortcut("z").disabled(!session.document.canUndo)
-                Button {session.document.redo()} label:{Image(systemName:"arrow.uturn.forward")}.help("Redo (⇧⌘Z)").accessibilityLabel("Redo annotation").keyboardShortcut("z",modifiers:[.command,.shift]).disabled(!session.document.canRedo)
-            }.padding(.horizontal,16).padding(.vertical,10)
+            toolbar
             Divider()
             HStack(spacing:0) {
                 VStack(alignment:.leading,spacing:0) {
                     AnnotationCanvas(session:session)
                         .frame(maxWidth:.infinity,maxHeight:.infinity)
                         .background(Color(nsColor:.underPageBackgroundColor))
-                    Text(session.hint).font(.callout).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading).padding(14)
+                    Text(session.hint).font(.callout).foregroundStyle(.secondary).frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal, 16).padding(.vertical, 9)
                 }
                 Divider()
-                inspector.frame(width:210)
+                inspector.frame(width:218)
             }
             Divider()
             HStack {
-                Text("\(Int(session.document.outputSize.width)) × \(Int(session.document.outputSize.height)) px").monospacedDigit()
+                let size = session.document.outputSize
+                Text("\(Int(size.width).formatted(.number.grouping(.never))) × \(Int(size.height).formatted(.number.grouping(.never))) px")
+                    .monospacedDigit()
+                    .accessibilityIdentifier("editor.outputSize")
                 Spacer()
                 EditorDragHandle(session:session).frame(width:134,height:28)
                 Spacer()
-                Text("Original preserved")
+                Text(session.document.state.crop == nil ? "Original preserved" : "Crop active")
             }.font(.caption).foregroundStyle(.secondary).padding(.horizontal,18).padding(.vertical,11)
         }
-        .frame(minWidth:920,idealWidth:1040,minHeight:620,idealHeight:760)
+        .frame(minWidth:840,idealWidth:1040,minHeight:580,idealHeight:740)
         .interactiveDismissDisabled(session.document.hasEdits || session.rendering)
         .confirmationDialog("Close without saving another copy?",isPresented:$confirmClose,titleVisibility:.visible) {
             Button("Close Editor",role:.destructive) {AppLifecycle.shared.close(session)}
@@ -111,122 +150,524 @@ struct AnnotationEditor: View {
             if session.rendering {ProgressView().controlSize(.small)}
             Button("Copy Image") {session.export(copy:true)}.disabled(session.rendering)
             Button("Save Copy…") {session.export(copy:false)}.buttonStyle(.borderedProminent).keyboardShortcut("s",modifiers:[.command,.shift]).disabled(session.rendering)
-            Button("Done") {if session.document.hasEdits {confirmClose=true} else {AppLifecycle.shared.close(session)}}.keyboardShortcut(.cancelAction).disabled(session.rendering)
+            Button("Done") {if session.document.hasEdits {confirmClose=true} else {AppLifecycle.shared.close(session)}}.disabled(session.rendering)
         }.padding(18)
     }
-    private var inspector:some View {
+    private var toolbar: some View {
+        HStack(spacing: 5) {
+            toolButton("Select", symbol: "cursorarrow", mode: .select, key: "V", showTitle: true)
+            toolButton("Crop", symbol: "crop", mode: .crop, key: "C", showTitle: true)
+            Divider().frame(height: 19).padding(.horizontal, 3)
+            ForEach(AnnotationTool.allCases) { tool in
+                toolButton(tool.title, symbol: tool.symbol, mode: .draw(tool), key: tool.shortcut)
+            }
+            Spacer(minLength: 8)
+            Button { session.undo() } label: { Image(systemName: "arrow.uturn.backward") }
+                .help("Undo (⌘Z)").accessibilityLabel("Undo edit")
+                .keyboardShortcut("z").disabled(!session.document.canUndo)
+            Button { session.redo() } label: { Image(systemName: "arrow.uturn.forward") }
+                .help("Redo (⇧⌘Z)").accessibilityLabel("Redo edit")
+                .keyboardShortcut("z", modifiers: [.command, .shift]).disabled(!session.document.canRedo)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private func toolButton(_ title: String, symbol: String, mode: AnnotationMode, key: String,
+                            showTitle: Bool = false) -> some View {
+        let selected = session.mode == mode
+        return Button { session.use(mode) } label: {
+            Label(title, systemImage: symbol)
+                .labelStyle(showTitle ? EditorToolLabel.withText : EditorToolLabel.icon)
+                .font(.system(size: 13, weight: .medium))
+                .frame(minWidth: 30, minHeight: 28)
+                .padding(.horizontal, showTitle ? 7 : 2)
+                .background(selected ? Color.accentColor.opacity(0.19) : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .overlay {
+                    if selected { RoundedRectangle(cornerRadius: 7).strokeBorder(Color.accentColor.opacity(0.55)) }
+                }
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help("\(title) (\(key) when the canvas is focused)")
+    }
+
+    private var inspector: some View {
         ScrollView {
-            VStack(alignment:.leading,spacing:20) {
-                VStack(alignment:.leading,spacing:10) {
-                    Text(session.tool.title).font(.headline)
-                    if session.tool == .redact {
-                        Text("Solid black · fully opaque").font(.callout)
-                        Text("Review the exported image before sharing. Only the area you mark is covered.").font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        Picker("Color",selection:$session.color) {ForEach(AnnotationColor.allCases) {Text($0.rawValue.capitalized).tag($0)}}
-                        if session.tool == .text {
-                            TextField("Annotation text",text:$session.text,axis:.vertical).lineLimit(2...5)
-                                .textFieldStyle(.roundedBorder)
-                            Stepper("Size: \(Int(session.fontSize)) px",value:$session.fontSize,in:8...180,step:2).font(.callout)
-                        } else if session.tool != .highlight {
-                            Stepper("Width: \(Int(session.lineWidth)) px",value:$session.lineWidth,in:1...80,step:1).font(.callout)
-                        }
-                    }
-                    Button("Add at Center") {session.addAtCenter()}
-                        .disabled(session.tool == .text && session.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-                        .help("Place the selected annotation using the keyboard")
-                }
+            VStack(alignment: .leading, spacing: 15) {
+                toolInspector
                 Divider()
-                VStack(alignment:.leading,spacing:10) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Background").font(.headline)
-                    Picker("Style",selection:Binding(get:{session.document.state.background},set:{session.document.background($0)})) {ForEach(AnnotationBackground.allCases) {Text($0.title).tag($0)}}
+                    Picker("Style", selection: Binding(get: { session.document.state.background },
+                                                       set: { session.document.background($0) })) {
+                        ForEach(AnnotationBackground.allCases) { Text($0.title).tag($0) }
+                    }
                     if session.document.state.background != .none {
-                        Stepper("Padding: \(Int(session.document.state.padding)) px",value:Binding(get:{Double(session.document.state.padding)},set:{session.document.padding($0)}),in:0...240,step:8).font(.callout)
-                        Toggle("Shadow",isOn:Binding(get:{session.document.state.shadow},set:{session.document.shadow($0)}))
+                        Stepper("Padding: \(Int(session.document.state.padding)) px",
+                                value: Binding(get: { session.document.state.padding }, set: { session.document.padding($0) }),
+                                in: 0...240, step: 8)
+                        Toggle("Shadow", isOn: Binding(get: { session.document.state.shadow }, set: { session.document.shadow($0) }))
                     }
                 }
                 Divider()
-                VStack(alignment:.leading,spacing:10) {
-                    Text("Annotations · \(session.document.state.marks.count)").font(.headline)
-                    if session.document.state.marks.isEmpty {Text("Choose a tool, then draw on the screenshot.").font(.callout).foregroundStyle(.secondary)}
-                    ForEach(Array(session.document.state.marks.enumerated()),id:\.element.id) {index,mark in
-                        HStack {
-                            Label("\(index+1). \(mark.tool.title)",systemImage:mark.tool.symbol).font(.callout)
-                            Spacer()
-                            Button {session.document.remove(mark.id)} label:{Image(systemName:"xmark")}.buttonStyle(.borderless).accessibilityLabel("Remove annotation \(index+1), \(mark.tool.title)").help("Remove this annotation")
+                Text("Annotations").font(.headline)
+                if session.document.state.marks.isEmpty {
+                    Text("New marks appear here.").foregroundStyle(.secondary)
+                } else {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(Array(session.document.state.marks.enumerated()), id: \.element.id) { index, mark in
+                            let selected = session.selectedID == mark.id
+                            Button { session.select(mark.id) } label: {
+                                Label(mark.tool == .step ? "Step \(mark.stepNumber)" : "\(index + 1). \(mark.tool.title)",
+                                      systemImage: mark.tool.symbol)
+                                    .frame(maxWidth: .infinity, minHeight: 25, alignment: .leading)
+                                    .padding(.horizontal, 5)
+                                    .background(selected ? Color.accentColor.opacity(0.18) : .clear,
+                                                in: RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .accessibilityIdentifier("editor.annotation.\(index + 1)")
                         }
                     }
                 }
-            }.padding(16)
+            }
+            .font(.callout)
+            .padding(15)
+        }
+        .background(.background)
+    }
+
+    @ViewBuilder private var toolInspector: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            switch session.mode {
+            case .select:
+                if let mark = session.selectedMark {
+                    Text(mark.tool == .step ? "Step \(mark.stepNumber)" : mark.tool.title).font(.headline)
+                    selectedProperties(mark)
+                    Button("Delete Annotation", role: .destructive) { session.deleteSelection() }
+                } else {
+                    Text("Selection").font(.headline)
+                    Text("Select a mark on the image or in the list.").foregroundStyle(.secondary)
+                }
+            case .crop:
+                Text("Crop").font(.headline)
+                Text("Keeps a region of the image and its annotations.").foregroundStyle(.secondary)
+                Button("Reset Crop") { session.document.resetCrop() }.disabled(session.document.state.crop == nil)
+            case .draw(let tool):
+                Text(tool == .step ? "Step \(session.document.nextStep)" : tool.title).font(.headline)
+                if tool == .redact {
+                    Text("Solid black · fully opaque")
+                } else {
+                    colorPicker($session.color)
+                    if tool == .text { TextField("Text to place", text: $session.text) }
+                    if tool.isPlaced {
+                        Stepper("Size: \(Int(session.fontSize)) px", value: $session.fontSize,
+                                in: tool == .step ? 24...180 : 8...180, step: 2)
+                    } else if tool.usesStroke {
+                        Stepper("Width: \(Int(session.lineWidth)) px", value: $session.lineWidth, in: 1...80)
+                    }
+                }
+                Button("Add at Center") { session.addAtCenter(tool) }
+                    .disabled(tool == .text && session.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help("Place the selected annotation using the keyboard")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func selectedProperties(_ mark: AnnotationMark) -> some View {
+        if mark.tool == .redact {
+            Text("Solid black · fully opaque")
+        } else {
+            colorPicker(Binding(get: { session.selectedMark?.color ?? mark.color },
+                                set: { color in session.editSelection { $0.color = color } }))
+            if mark.tool == .text {
+                AnnotationTextEdit(original: mark.text) { text in session.editSelection { $0.text = text } }
+                    .id(mark.id)
+            }
+            if mark.tool == .step {
+                Stepper("Number: \(mark.stepNumber)", value: Binding(get: { session.selectedMark?.stepNumber ?? mark.stepNumber },
+                    set: { number in session.editSelection { $0.stepNumber = number } }), in: 1...9999)
+            }
+            if mark.tool.isPlaced {
+                Stepper("Size: \(Int(mark.fontSize)) px", value: Binding(get: { session.selectedMark?.fontSize ?? mark.fontSize },
+                    set: { size in session.editSelection { $0.fontSize = size } }), in: mark.tool == .step ? 18...180 : 8...180, step: 2)
+            } else if mark.tool.usesStroke {
+                Stepper("Width: \(Int(mark.lineWidth)) px", value: Binding(get: { session.selectedMark?.lineWidth ?? mark.lineWidth },
+                    set: { width in session.editSelection { $0.lineWidth = width } }), in: 1...80)
+            }
+        }
+    }
+
+    private func colorPicker(_ selection: Binding<AnnotationColor>) -> some View {
+        Picker("Color", selection: selection) {
+            ForEach(AnnotationColor.allCases) { color in
+                Label(color.rawValue.capitalized, systemImage: "circle.fill")
+                    .foregroundStyle(Color(cgColor: color.cgColor()))
+                    .tag(color)
+            }
         }
     }
 }
 
-private struct AnnotationCanvas:NSViewRepresentable {
-    @ObservedObject var session:AnnotationEditorModel
-    func makeNSView(context:Context)->AnnotationCanvasView {
-        let view=AnnotationCanvasView();view.setAccessibilityElement(true);view.setAccessibilityRole(.image)
-        view.setAccessibilityLabel("Screenshot annotation canvas. Draw with the pointer, or use Add at Center to place the selected tool with the keyboard.")
-        return view
-    }
-    func updateNSView(_ view:AnnotationCanvasView,context:Context) {
-        view.image=session.snapshot.image;view.state=session.document.state
-        view.tool=session.tool;view.color=session.color;view.lineWidth=session.lineWidth;view.fontSize=session.fontSize;view.annotationText=session.text
-        view.onCommit={session.document.add($0)};view.needsDisplay=true
+private enum EditorToolLabel: LabelStyle {
+    case withText, icon
+
+    @ViewBuilder func makeBody(configuration: Configuration) -> some View {
+        if self == .withText {
+            HStack(spacing: 5) { configuration.icon; configuration.title }
+        } else {
+            configuration.icon
+        }
     }
 }
-private final class AnnotationCanvasView:NSView {
-    var image:CGImage?
-    var state=AnnotationState()
-    var tool:AnnotationTool = .arrow
-    var color:AnnotationColor = .red
-    var lineWidth:CGFloat=4
-    var fontSize:CGFloat=28
-    var annotationText=""
-    var onCommit:((AnnotationMark)->Void)?
-    private var draft:AnnotationMark?
-    override var isFlipped:Bool {true}
-    override var acceptsFirstResponder:Bool {true}
+
+private struct AnnotationTextEdit: View {
+    let original: String
+    let apply: (String) -> Void
+    @State private var draft = ""
+    private var canApply: Bool { draft != original && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    var body: some View {
+        TextField("Annotation text", text: $draft, axis: .vertical)
+            .lineLimit(1...4)
+            .onSubmit { if canApply { apply(draft) } }
+            .onChange(of: original, initial: true) { draft = original }
+        Button("Apply Text") { apply(draft) }.disabled(!canApply)
+    }
+}
+
+extension AnnotationTool {
+    var shortcut: String {
+        switch self {
+        case .arrow: return "A"
+        case .rectangle: return "R"
+        case .ellipse: return "E"
+        case .text: return "T"
+        case .step: return "N"
+        case .highlight: return "H"
+        case .redact: return "X"
+        }
+    }
+}
+
+private struct AnnotationCanvas: NSViewRepresentable {
+    @ObservedObject var session: AnnotationEditorModel
+
+    func makeNSView(context: Context) -> AnnotationCanvasView { AnnotationCanvasView() }
+
+    func updateNSView(_ view: AnnotationCanvasView, context: Context) {
+        view.update(session)
+    }
+}
+
+@MainActor final class AnnotationCanvasView: NSView {
+    private weak var session: AnnotationEditorModel?
+    private var mode: AnnotationMode?
+    private var tracking: NSTrackingArea?
+    private var gesture: Gesture?
+    private var pointer: CGPoint?
+    private var drawnMark: AnnotationMark?
+    private var movedMark: AnnotationMark?
+    private var cropRegion: CGRect?
+    private let handleRadius: CGFloat = 4
+
+    private enum Gesture {
+        case draw(AnnotationMark, CGPoint)
+        case move(AnnotationMark, CGPoint)
+        case resize(AnnotationMark, AnnotationHandle, CGPoint, CGPoint)
+        case crop(CGPoint)
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel("Screenshot canvas")
+        setAccessibilityHelp("Use the toolbar or press V to select and C to crop. Arrow keys move the selected annotation. Delete removes it.")
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        // The editor's own termination guard must receive Quit while its sheet is open.
         window?.preventsApplicationTerminationWhenModal = false
     }
-    override func resetCursorRects() {addCursorRect(bounds,cursor:.crosshair)}
-    private var imageSize:CGSize {CGSize(width:image?.width ?? 1,height:image?.height ?? 1)}
-    private var fit:CGRect {AnnotationGeometry.fit(content:CGSize(width:imageSize.width+state.effectivePadding*2,height:imageSize.height+state.effectivePadding*2),in:bounds.insetBy(dx:24,dy:24))}
-    override func draw(_ dirtyRect:NSRect) {
-        guard let image,let context=NSGraphicsContext.current?.cgContext,fit.width>0 else {return}
-        context.saveGState();defer {context.restoreGState()}
-        context.translateBy(x:fit.minX,y:fit.minY)
-        let scale=fit.width/(imageSize.width+state.effectivePadding*2);context.scaleBy(x:scale,y:scale)
-        var drawing=state;if let draft {drawing.marks.append(draft)}
-        AnnotationRenderer.draw(image:image,state:drawing,in:context)
+
+    func update(_ session: AnnotationEditorModel) {
+        self.session = session
+        if mode != session.mode {
+            mode = session.mode
+            clearGesture()
+        }
+        if let viewport {
+            let size = session.document.imageBounds.size
+            setAccessibilityValue("\(Int(size.width)) by \(Int(size.height)) image pixels")
+            if let pointer { updateCursor(at: pointer, viewport: viewport) }
+        }
+        needsDisplay = true
     }
-    override func mouseDown(with event:NSEvent) {
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited, .cursorUpdate],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    private var viewport: AnnotationViewport? {
+        guard let session else { return nil }
+        let document = session.document
+        let fit = AnnotationGeometry.fit(content: document.outputSize, in: bounds.insetBy(dx: 24, dy: 20))
+        guard fit.width > 0 else { return nil }
+        return AnnotationViewport(fit: fit, region: document.imageBounds, padding: document.state.effectivePadding)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let session, let viewport, let context = NSGraphicsContext.current?.cgContext else { return }
+        var state = session.document.state
+        if let drawnMark { state.marks.append(drawnMark) }
+        if let movedMark, let index = state.marks.firstIndex(where: { $0.id == movedMark.id }) {
+            state.marks[index] = movedMark
+        }
+
+        context.saveGState()
+        context.translateBy(x: viewport.fit.minX, y: viewport.fit.minY)
+        context.scaleBy(x: viewport.scale, y: viewport.scale)
+        AnnotationRenderer.draw(image: session.snapshot.image, state: state, in: context)
+        context.restoreGState()
+
+        if let cropRegion {
+            drawCrop(cropRegion, viewport: viewport, in: context)
+        } else if session.mode == .select, let selected = movedMark ?? session.selectedMark {
+            drawSelection(selected, viewport: viewport, in: context)
+        }
+    }
+
+    private func drawCrop(_ region: CGRect, viewport: AnnotationViewport, in context: CGContext) {
+        let selection = viewport.viewRect(region)
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.clip(to: viewport.imageFrame)
+        let mask = CGMutablePath()
+        mask.addRect(viewport.imageFrame)
+        mask.addRect(selection)
+        context.addPath(mask)
+        context.setFillColor(CGColor(gray: 0, alpha: 0.50))
+        context.fillPath(using: .evenOdd)
+        context.setLineWidth(3)
+        context.setStrokeColor(CGColor(gray: 1, alpha: 0.90))
+        context.stroke(selection)
+        context.setLineWidth(1.5)
+        context.setStrokeColor(NSColor.controlAccentColor.cgColor)
+        context.stroke(selection)
+    }
+
+    private func drawSelection(_ mark: AnnotationMark, viewport: AnnotationViewport, in context: CGContext) {
+        let pixels = AnnotationGeometry.bounds(of: mark)
+        guard viewport.region.insetBy(dx: -1, dy: -1).intersects(pixels.insetBy(dx: -1, dy: -1)) else { return }
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.clip(to: viewport.imageFrame.insetBy(dx: -6, dy: -6))
+        let border = CGMutablePath()
+        if mark.tool == .arrow {
+            border.move(to: viewport.viewPoint(mark.start))
+            border.addLine(to: viewport.viewPoint(mark.end))
+        } else {
+            border.addRect(viewport.viewRect(pixels))
+        }
+        context.setLineWidth(3)
+        context.setStrokeColor(CGColor(gray: 1, alpha: 0.94))
+        context.addPath(border)
+        context.strokePath()
+        context.setLineWidth(1.5)
+        context.setStrokeColor(NSColor.controlAccentColor.cgColor)
+        context.addPath(border)
+        context.strokePath()
+
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        for (_, point) in visibleHandles(mark, viewport: viewport) {
+            let box = CGRect(x: point.x - handleRadius, y: point.y - handleRadius,
+                             width: handleRadius * 2, height: handleRadius * 2)
+            context.fill(box)
+            context.stroke(box)
+        }
+    }
+
+    private func visibleHandles(_ mark: AnnotationMark, viewport: AnnotationViewport) -> [(AnnotationHandle, CGPoint)] {
+        let visible = viewport.region.insetBy(dx: -0.01, dy: -0.01)
+        return AnnotationGeometry.handles(for: mark).filter { visible.contains($0.1) }
+            .map { ($0.0, viewport.viewPoint($0.1)) }
+    }
+
+    private func handle(at location: CGPoint, mark: AnnotationMark, viewport: AnnotationViewport) -> (AnnotationHandle, CGPoint)? {
+        let nearby = visibleHandles(mark, viewport: viewport)
+            .map { ($0.0, $0.1, hypot(location.x - $0.1.x, location.y - $0.1.y)) }
+            .filter { $0.2 <= 8 }
+        guard let nearest = nearby.min(by: { $0.2 < $1.2 }),
+              let anchor = viewport.sourcePoint(nearest.1, clamped: true) else { return nil }
+        return (nearest.0, anchor)
+    }
+
+    private func mark(at point: CGPoint, in session: AnnotationEditorModel, viewport: AnnotationViewport) -> AnnotationMark? {
+        let marks = session.document.state.marks.reversed()
+        let tolerance = 6 / viewport.scale
+        return marks.first { $0.tool == .redact && AnnotationGeometry.hitTest(point, mark: $0, tolerance: tolerance) }
+            ?? marks.first { $0.tool != .redact && AnnotationGeometry.hitTest(point, mark: $0, tolerance: tolerance) }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let session, let viewport else { return }
         window?.makeFirstResponder(self)
-        draft = nil
-        let location=convert(event.locationInWindow,from:nil)
-        guard let start=AnnotationGeometry.sourcePoint(location,fit:fit,imageSize:imageSize,padding:state.effectivePadding) else {return}
-        draft=AnnotationMark(tool:tool,start:start,end:start,color:color,lineWidth:lineWidth,text:annotationText,fontSize:fontSize);needsDisplay=true
-    }
-    override func mouseDragged(with event:NSEvent) {
-        draft = mark(at: event)
+        clearGesture()
+        let location = convert(event.locationInWindow, from: nil)
+        if session.mode == .select, let selected = session.selectedMark,
+           let (handle, anchor) = handle(at: location, mark: selected, viewport: viewport),
+           let pixel = viewport.sourcePoint(location, clamped: true) {
+            gesture = .resize(selected, handle, anchor, pixel)
+            updateCursor(at: location, viewport: viewport)
+            return
+        }
+
+        guard let pixel = viewport.sourcePoint(location) else {
+            if session.mode == .select { session.select(nil) }
+            return
+        }
+        switch session.mode {
+        case .draw(let tool):
+            gesture = .draw(session.mark(tool, start: pixel, end: pixel), pixel)
+        case .crop:
+            gesture = .crop(pixel)
+        case .select:
+            let hit = mark(at: pixel, in: session, viewport: viewport)
+            let selected = session.selectedMark
+            let insideSelection = selected.map { AnnotationGeometry.bounds(of: $0).contains(pixel) } ?? false
+            if let target = hit ?? (insideSelection ? selected : nil) {
+                session.select(target.id)
+                gesture = .move(target, pixel)
+            } else {
+                session.select(nil)
+            }
+        }
+        updateCursor(at: location, viewport: viewport)
         needsDisplay = true
     }
-    override func mouseUp(with event:NSEvent) {
-        let completed = mark(at: event)
-        draft = nil
+
+    override func mouseDragged(with event: NSEvent) { updateGesture(at: convert(event.locationInWindow, from: nil)) }
+
+    override func mouseUp(with event: NSEvent) {
+        let location = convert(event.locationInWindow, from: nil)
+        updateGesture(at: location)
+        if let session {
+            if let drawnMark { session.document.add(drawnMark) }
+            if let movedMark { session.document.replace(movedMark) }
+            if let cropRegion { session.document.crop(to: cropRegion) }
+        }
+        clearGesture()
+        if let viewport { updateCursor(at: location, viewport: viewport) }
+    }
+
+    private func updateGesture(at location: CGPoint) {
+        guard let gesture, let session, let viewport,
+              let pixel = viewport.sourcePoint(location, clamped: true) else { return }
+        switch gesture {
+        case .draw(var mark, let anchor):
+            mark.end = mark.tool.isPlaced ? anchor : pixel
+            drawnMark = mark
+        case .move(let mark, let anchor):
+            movedMark = AnnotationGeometry.move(mark, by: CGSize(width: pixel.x - anchor.x, height: pixel.y - anchor.y),
+                                                in: session.document.imageSize)
+        case .resize(let mark, let handle, let anchor, let pressed):
+            let delta = CGSize(width: pixel.x - pressed.x, height: pixel.y - pressed.y)
+            movedMark = hypot(delta.width, delta.height) * viewport.scale < 1 ? nil :
+                AnnotationGeometry.resize(mark, handle: handle, to: CGPoint(x: anchor.x + delta.width, y: anchor.y + delta.height),
+                                          in: session.document.imageSize)
+        case .crop(let anchor):
+            let requested = AnnotationGeometry.rect(from: anchor, to: pixel)
+            cropRegion = requested.width * viewport.scale >= 3 && requested.height * viewport.scale >= 3 ?
+                AnnotationGeometry.crop(requested, in: session.document.imageSize)?.intersection(viewport.region) : nil
+        }
         needsDisplay = true
-        if let completed { onCommit?(completed) }
     }
-    private func mark(at event: NSEvent) -> AnnotationMark? {
-        guard let draft else { return nil }
-        return AnnotationGeometry.markAtPointer(draft, location: convert(event.locationInWindow, from: nil),
-                                                fit: fit, imageSize: imageSize, padding: state.effectivePadding)
+
+    private func clearGesture() {
+        gesture = nil
+        drawnMark = nil
+        movedMark = nil
+        cropRegion = nil
+        needsDisplay = true
     }
-    override func keyDown(with event:NSEvent) {
-        if event.keyCode==53 {draft=nil;needsDisplay=true} else {super.keyDown(with:event)}
+
+    override func mouseMoved(with event: NSEvent) {
+        if let viewport { updateCursor(at: convert(event.locationInWindow, from: nil), viewport: viewport) }
+    }
+
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func cursorUpdate(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseExited(with event: NSEvent) {
+        pointer = nil
+        if gesture == nil { NSCursor.arrow.set() }
+    }
+
+    private func updateCursor(at location: CGPoint, viewport: AnnotationViewport) {
+        pointer = location
+        guard let session else { return }
+        if case .move? = gesture { NSCursor.closedHand.set(); return }
+        if session.mode == .select {
+            if let selected = session.selectedMark, handle(at: location, mark: selected, viewport: viewport) != nil {
+                NSCursor.crosshair.set()
+            } else if let pixel = viewport.sourcePoint(location),
+                      mark(at: pixel, in: session, viewport: viewport) != nil ||
+                      session.selectedMark.map({ AnnotationGeometry.bounds(of: $0).contains(pixel) }) == true {
+                NSCursor.openHand.set()
+            } else {
+                NSCursor.arrow.set()
+            }
+        } else if viewport.imageFrame.contains(location) {
+            NSCursor.crosshair.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if gesture != nil { clearGesture() } else { session?.select(nil) }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard let session, event.modifierFlags.intersection([.command, .option, .control]).isEmpty else {
+            super.keyDown(with: event)
+            return
+        }
+        let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
+        switch event.keyCode {
+        case 53: cancelOperation(nil)
+        case 51, 117: session.deleteSelection()
+        case 123: session.moveSelection(dx: -step, dy: 0)
+        case 124: session.moveSelection(dx: step, dy: 0)
+        case 125: session.moveSelection(dx: 0, dy: step)
+        case 126: session.moveSelection(dx: 0, dy: -step)
+        default:
+            switch event.charactersIgnoringModifiers?.uppercased() {
+            case "V": session.use(.select)
+            case "C": session.use(.crop)
+            case let key?:
+                if let tool = AnnotationTool.allCases.first(where: { $0.shortcut == key }) {
+                    session.use(.draw(tool))
+                } else {
+                    super.keyDown(with: event)
+                }
+            case nil: super.keyDown(with: event)
+            }
+        }
     }
 }
 

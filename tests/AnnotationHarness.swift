@@ -38,7 +38,7 @@ func checkPointerRelease() throws {
         document.add(release)
         return document.state.marks
     }
-    for tool in AnnotationTool.allCases where tool != .text {
+    for tool in AnnotationTool.allCases where !tool.isPlaced {
         let draft = AnnotationMark(tool: tool, start: start, end: start)
         // Direct down/up, with no intermediate mouseDragged event.
         let marks = try commit(draft, at: up)
@@ -53,10 +53,73 @@ func checkPointerRelease() throws {
     try check(try commit(text, at: down).first?.start == start, "text click creates label")
     try check(try commit(text, at: up).first?.end == start, "moving pointer preserves text anchor")
 }
+func checkEditing(image: CGImage) throws {
+    let size = CGSize(width: 400, height: 240)
+    let region = CGRect(x: 40, y: 90, width: 220, height: 110)
+    var document = AnnotationDocument(imageSize: size)
+    let mark = AnnotationMark(tool: .rectangle, start: CGPoint(x: 60, y: 100), end: CGPoint(x: 100, y: 130))
+    document.add(mark)
+    let moved = AnnotationGeometry.move(mark, by: CGSize(width: 30, height: 20), in: size)
+    try check(moved.id == mark.id && moved.start == CGPoint(x: 90, y: 120), "move retains identity and changes coordinates")
+    try check(AnnotationGeometry.hitTest(CGPoint(x: 130, y: 140), mark: moved, tolerance: 4), "stroke hit")
+    try check(!AnnotationGeometry.hitTest(CGPoint(x: 110, y: 135), mark: moved, tolerance: 4), "hollow center allows underlying hit")
+    document.replace(moved)
+    let resized = AnnotationGeometry.resize(moved, handle: .bottomRight, to: CGPoint(x: 145, y: 175), in: size)
+    try check(resized.start == moved.start && resized.end == CGPoint(x: 145, y: 175), "corner fixes opposite edge")
+    document.replace(resized)
+    let arrow = AnnotationMark(tool: .arrow, start: CGPoint(x: 65, y: 90), end: CGPoint(x: 120, y: 135))
+    let changedArrow = AnnotationGeometry.resize(arrow, handle: .arrowEnd, to: CGPoint(x: 155, y: 140), in: size)
+    try check(changedArrow.start == arrow.start && changedArrow.end == CGPoint(x: 155, y: 140), "arrow endpoints adjust independently")
+    document.crop(to: region)
+    try check(document.outputSize == region.size && document.state.marks == [resized], "crop retains image-space marks")
+    document.undo()
+    try check(document.state.crop == nil && document.state.marks == [resized], "undo crop independently")
+    document.undo()
+    try check(document.state.marks == [moved], "undo resize as one revision")
+    document.undo()
+    try check(document.state.marks == [mark], "undo move as one revision")
+    document.redo(); document.redo(); document.redo()
+    try check(document.state.crop == region && document.state.marks == [resized], "redo restores mark and crop")
+    for scale in [CGFloat(1), 2] {
+        let padding: CGFloat = 12
+        let fit = CGRect(x: 17, y: 23, width: (region.width + 2 * padding) * scale, height: (region.height + 2 * padding) * scale)
+        let viewport = AnnotationViewport(fit: fit, region: region, padding: padding)
+        let target = CGPoint(x: 62, y: 173)
+        try check(viewport.sourcePoint(viewport.viewPoint(target)) == target, "1x/2x crop/padding inverse")
+        try check(viewport.sourcePoint(fit.origin) == nil, "padded area cannot start a mark")
+        try check(viewport.sourcePoint(fit.origin, clamped: true) == region.origin, "clamped pointer reaches crop edge")
+    }
+    document.resetCrop()
+    try check(document.state.crop == nil && document.state.marks == [resized], "crop reset reveals the same source")
+    document.undo()
+    try check(document.imageBounds == region, "crop reset is one undoable step")
+
+    var redacted = AnnotationDocument(imageSize: size)
+    let redaction = AnnotationMark(tool: .redact, start: CGPoint(x: 38.2, y: 112.2), end: CGPoint(x: 93.8, y: 146.2))
+    redacted.add(redaction)
+    redacted.add(AnnotationMark(tool: .highlight, start: CGPoint(x: 40, y: 120), end: CGPoint(x: 90, y: 138), color: .yellow))
+    let first = AnnotationMark(tool: .step, start: CGPoint(x: 155, y: 165), end: CGPoint(x: 155, y: 165), color: .blue, fontSize: 36)
+    redacted.add(first)
+    try check(redacted.nextStep == 2, "numbered step sequence")
+    redacted.crop(to: CGRect(x: 40, y: 90, width: 179.8, height: 79.9))
+    redacted.background(.paper)
+    redacted.padding(12)
+    redacted.shadow(false)
+    let rendered = try AnnotationRenderer.render(image: image, state: redacted.state)
+    try check(rendered.width == 204 && rendered.height == 104, "crop dimensions round in pixel space before padding")
+    try check(rgba(rendered, 15, 38) == [0,0,0,255], "redaction stays opaque across crop edge and over highlight")
+    try check(rgba(rendered, 180, 14) == rgba(image, 208, 92), "crop preserves exact upper original pixel")
+    try check(rgba(rendered, 180, 58) == rgba(image, 208, 136), "crop preserves exact lower original pixel")
+    let bytes = try AnnotationRenderer.png(rendered)
+    let decoded = CGImageSourceCreateImageAtIndex(CGImageSourceCreateWithData(bytes as CFData, nil)!, 0, nil)!
+    try check(rgba(decoded, 15, 38) == [0,0,0,255], "edited PNG contains opaque black pixels")
+}
+
 @main struct AnnotationHarness {
  static func main() throws {
     try checkPointerRelease()
     let original=fixture();let baseline=try AnnotationRenderer.png(original)
+    try checkEditing(image: original)
     var doc=AnnotationDocument(imageSize:CGSize(width:400,height:240))
     let unchanged=try AnnotationRenderer.render(image:original,state:doc.state)
     try check(rgba(unchanged,2,2)==rgba(original,2,2),"top orientation preserved")
@@ -97,6 +160,6 @@ func checkPointerRelease() throws {
     if CommandLine.arguments.count>1 {
         let url=URL(fileURLWithPath:CommandLine.arguments[1]);try png.write(to:url)
     }
-    print("PASS: mouse-up without drag callbacks, clipping, text anchoring, orientation, 6 tools, redaction pixel coverage, PNG flattening, undo/redo, background and source preservation")
+    print("PASS: mouse-up without drag callbacks, clipping, text anchoring, orientation, 7 tools, move/resize, 1×/2× crop, exact pixels, redaction, PNG, history and source preservation")
  }
 }

@@ -1,0 +1,170 @@
+import AppKit
+import SwiftUI
+
+@main struct AnnotationInteractionHarness: App {
+    @StateObject private var session = AnnotationEditorModel(snapshot: makeFixture())
+
+    var body: some Scene {
+        WindowGroup("ShotSense Editor QA", id: "editor") {
+            AnnotationEditor(session: session)
+                .preferredColorScheme(CommandLine.arguments.contains("--light") ? .light : .dark)
+                .task {
+                    guard !CommandLine.arguments.contains("--interactive") else { return }
+                    let output = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+                    do {
+                        try await runChecks()
+                        try "PASS signed editor window: pointer draw, select, move, resize, keyboard, crop, undo/redo and screenshot evidence"
+                            .write(to: output.appendingPathComponent("result.txt"), atomically: true, encoding: .utf8)
+                    } catch {
+                        try? error.localizedDescription.write(to: output.appendingPathComponent("result.txt"),
+                                                             atomically: true, encoding: .utf8)
+                    }
+                    NSApp.terminate(nil)
+                }
+        }.defaultSize(width: 1080, height: 725)
+    }
+
+    @MainActor private func runChecks() async throws {
+        func findCanvas(in view: NSView) -> AnnotationCanvasView? {
+            view as? AnnotationCanvasView ?? view.subviews.lazy.compactMap { findCanvas(in: $0) }.first
+        }
+        try await Task.sleep(for: .milliseconds(450))
+        guard let window = NSApp.windows.first(where: { $0.title == "ShotSense Editor QA" }),
+              let content = window.contentView, let canvas = findCanvas(in: content) else {
+            throw BridgeError(message: "The signed fixture did not display the editor canvas.")
+        }
+        content.layoutSubtreeIfNeeded()
+
+        func getViewport() -> AnnotationViewport {
+            let document = session.document
+            let fit = AnnotationGeometry.fit(content: document.outputSize, in: canvas.bounds.insetBy(dx: 24, dy: 20))
+            return AnnotationViewport(fit: fit, region: document.imageBounds, padding: document.state.effectivePadding)
+        }
+        func at(_ point: CGPoint) -> CGPoint { canvas.convert(getViewport().viewPoint(point), to: nil) }
+        func pointer(_ kind: NSEvent.EventType, _ pixel: CGPoint) {
+            let event = NSEvent.mouseEvent(with: kind, location: at(pixel), modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1)!
+            switch kind {
+            case .leftMouseDown: canvas.mouseDown(with: event)
+            case .leftMouseDragged: canvas.mouseDragged(with: event)
+            default: canvas.mouseUp(with: event)
+            }
+        }
+        func gesture(_ start: CGPoint, _ end: CGPoint) {
+            pointer(.leftMouseDown, start)
+            for delta in [0.2, 0.45, 0.7] {
+                pointer(.leftMouseDragged, CGPoint(x: start.x + (end.x - start.x) * delta,
+                                                   y: start.y + (end.y - start.y) * delta))
+            }
+            pointer(.leftMouseUp, end)
+        }
+        func press(_ code: UInt16, character: String = "", modifiers: NSEvent.ModifierFlags = []) {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: code)!
+            canvas.keyDown(with: event)
+        }
+        func save(_ name: String) throws {
+            let url = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).appendingPathComponent(name)
+            content.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            guard let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) else {
+                throw BridgeError(message: "Could not render the QA window to a bitmap.")
+            }
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            guard let bytes = bitmap.representation(using: .png, properties: [:]) else {
+                throw BridgeError(message: "Could not encode the QA window bitmap.")
+            }
+            try bytes.write(to: url, options: .atomic)
+        }
+        func check(_ condition: Bool, _ failure: String) throws {
+            if !condition { throw BridgeError(message: failure) }
+        }
+
+        session.use(.draw(.rectangle))
+        session.lineWidth = 6
+        try await Task.sleep(for: .milliseconds(60))
+        gesture(CGPoint(x: 168, y: 320), CGPoint(x: 586, y: 674))
+        try check(session.document.state.marks.count == 1, "Rectangle gesture must commit exactly one mark")
+        let original = session.document.state.marks[0]
+        press(9, character: "v")
+        try await Task.sleep(for: .milliseconds(60))
+        gesture(CGPoint(x: 168, y: 465), CGPoint(x: 204, y: 444))
+        guard let moved = session.selectedMark else { throw BridgeError(message: "Canvas failed to select the rectangle") }
+        try check(moved.id == original.id && abs(moved.start.x - original.start.x - 36) < 0.01, "Drag must move the selected rectangle")
+        session.undo()
+        try check(session.selectedMark == original, "One undo must revert the completed movement")
+        session.redo()
+        try check(session.selectedMark == moved, "Redo must restore the movement")
+        let handle = CGPoint(x: moved.rect.maxX, y: moved.rect.maxY)
+        gesture(handle, CGPoint(x: handle.x - 73, y: handle.y - 19))
+        guard let resized = session.selectedMark else { throw BridgeError(message: "Resize lost selection") }
+        try check(abs(resized.rect.width - (moved.rect.width - 73)) < 0.01, "Corner handle must resize the selected rectangle")
+        press(124, modifiers: [.shift])
+        try check(abs(session.selectedMark!.start.x - resized.start.x - 10) < 0.01, "Shift-arrow must nudge precisely")
+        press(51)
+        try check(session.document.state.marks.isEmpty, "Delete must remove the selected rectangle")
+        session.undo()
+
+        session.color = .blue
+        session.use(.draw(.step))
+        try await Task.sleep(for: .milliseconds(60))
+        for point in [CGPoint(x: 144, y: 341), CGPoint(x: 616, y: 341), CGPoint(x: 518, y: 148)] {
+            gesture(point, point)
+        }
+        try check(session.document.state.marks.filter { $0.tool == .step }.map(\.stepNumber) == [1, 2, 3],
+                  "Step tool must commit incremental markers")
+        session.use(.draw(.redact))
+        try await Task.sleep(for: .milliseconds(60))
+        gesture(CGPoint(x: 757, y: 147), CGPoint(x: 1033, y: 202))
+        session.select(original.id)
+        try await Task.sleep(for: .milliseconds(110))
+        if !CommandLine.arguments.contains("--light") { try save("annotation-selection-dark.png") }
+
+        session.use(.crop)
+        try await Task.sleep(for: .milliseconds(100))
+        gesture(CGPoint(x: 74.25, y: 84.25), CGPoint(x: 1096.75, y: 682.75))
+        try check(session.document.imageBounds == CGRect(x: 74, y: 84, width: 1023, height: 599), "Crop must match the selected source pixels")
+        session.undo()
+        try check(session.document.state.crop == nil && session.document.state.marks.count == 5, "Crop undo must restore the original region")
+        session.redo()
+        try check(session.document.outputSize == CGSize(width: 1023, height: 599), "Crop redo must restore its output geometry")
+        try await Task.sleep(for: .milliseconds(120))
+        if CommandLine.arguments.contains("--light") { try save("annotation-crop-light.png") }
+    }
+
+    private static func makeFixture() -> CaptureSnapshot {
+        let width = 1200, height = 750
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let cg = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                           space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        cg.setFillColor(CGColor(red: 0.94, green: 0.96, blue: 0.99, alpha: 1))
+        cg.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        cg.setFillColor(CGColor(red: 0.04, green: 0.13, blue: 0.29, alpha: 1))
+        cg.fill(CGRect(x: 72, y: 442, width: 1056, height: 224))
+        cg.setFillColor(CGColor(red: 0.27, green: 0.55, blue: 0.99, alpha: 1))
+        cg.fill(CGRect(x: 102, y: 473, width: 268, height: 38))
+        cg.setFillColor(CGColor(red: 0.63, green: 0.75, blue: 0.92, alpha: 1))
+        for (column, bars) in [[101, 180, 131, 220], [117, 211, 180, 253]].enumerated() {
+            for (index, bar) in bars.enumerated() {
+                cg.fill(CGRect(x: 125 + column * 483 + index * 95, y: 85, width: 56, height: bar))
+            }
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
+        let white = NSColor.white
+        func text(_ value: String, x: CGFloat, y: CGFloat, size: CGFloat, color: NSColor, weight: NSFont.Weight = .regular) {
+            NSAttributedString(string: value, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight),
+                                                          .foregroundColor: color]).draw(at: CGPoint(x: x, y: y))
+        }
+        text("Studio overview", x: 104, y: 563, size: 46, color: white, weight: .semibold)
+        text("Synthetic analytics dashboard", x: 106, y: 524, size: 23, color: .white.withAlphaComponent(0.75))
+        text("Monthly activity", x: 128, y: 367, size: 26, color: .black, weight: .semibold)
+        text("Sessions by channel", x: 612, y: 367, size: 26, color: .black, weight: .semibold)
+        NSGraphicsContext.restoreGraphicsState()
+        let image = cg.makeImage()!
+        return CaptureSnapshot(filename: "Synthetic dashboard.png", image: image, pngData: try! AnnotationRenderer.png(image))
+    }
+}

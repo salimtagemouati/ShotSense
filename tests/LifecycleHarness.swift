@@ -15,7 +15,7 @@ import AppKit
             CaptureSnapshot(filename: "fixture.png", image: image, pngData: try CaptureSnapshot.png(image)))
         lifecycle.present(editor!, in: library)
         check(lifecycle.quitDecision == .allow, "opening an untouched editor does not prompt")
-        editor!.addAtCenter()
+        editor!.addAtCenter(.arrow)
         check(lifecycle.quitDecision == .confirmDiscard, "unexported annotation requires confirmation")
         editor!.document.undo()
         check(lifecycle.quitDecision == .allow, "undo to clean state permits quit")
