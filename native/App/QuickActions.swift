@@ -22,10 +22,9 @@ import UniformTypeIdentifiers
     }
 
     func copyImage(snapshot: CaptureSnapshot) {
-        let item = NSPasteboardItem()
-        item.setData(snapshot.pngData, forType: .png)
-        NSPasteboard.general.clearContents()
-        if !NSPasteboard.general.writeObjects([item]) { present(BridgeError(message: "The screenshot could not be copied. Try again.")) }
+        if !ScreenshotClipboard.writePNG(snapshot.pngData, to: .general) {
+            present(BridgeError(message: "The screenshot could not be copied. Try again."))
+        }
     }
 
     func saveCopy(snapshot: CaptureSnapshot) {
@@ -51,7 +50,7 @@ import UniformTypeIdentifiers
     }
 
     /// Supplies image bytes, never a pathname that can become stale during an automatic rename.
-    func itemProvider(for item: Capture, onFailure: (@MainActor (String) -> Void)? = nil) -> NSItemProvider {
+    func itemProvider(for item: Capture, onFailure: (@MainActor @Sendable (String) -> Void)? = nil) -> NSItemProvider {
         let provider = NSItemProvider()
         provider.suggestedName = (item.filename as NSString).lastPathComponent
         // Freeze at drag start, before a destination requests bytes on drop.

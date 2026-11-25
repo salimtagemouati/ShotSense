@@ -30,16 +30,37 @@ enum CapturePreferences {
     }
 }
 
+enum NativeCaptureError: LocalizedError {
+    case permissionDenied
+    case previousAreaUnavailable(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .permissionDenied:
+            return "Allow ShotSense in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen ShotSense."
+        case .previousAreaUnavailable(let message):
+            return message
+        }
+    }
+}
+
 struct PreviousCaptureArea {
     let displayID: CGDirectDisplayID
+    let displayUUID: UUID
     let displayFrame: CGRect
     let scale: CGFloat
+    let rotation: Double
     let rect: CGRect
 
-    func matches(displayID: CGDirectDisplayID, frame: CGRect, scale: CGFloat) -> Bool {
-        self.displayID == displayID && displayFrame == frame && self.scale == scale &&
-            CGRect(origin: .zero, size: frame.size).contains(rect)
+    func matches(displayID: CGDirectDisplayID, uuid: UUID?, frame: CGRect, scale: CGFloat, rotation: Double) -> Bool {
+        self.displayID == displayID && displayUUID == uuid && displayFrame == frame && self.scale == scale &&
+            self.rotation == rotation && CGRect(origin: .zero, size: frame.size).contains(rect)
     }
+}
+
+struct NativeCapturePublicationFailure: LocalizedError {
+    let cause: Error
+    var errorDescription: String? { cause.localizedDescription }
 }
 
 struct NativeCaptureFrame {
@@ -53,10 +74,32 @@ struct NativeCaptureFrame {
     let mode: NativeCaptureMode
 
     func snapshot() async throws -> CaptureSnapshot {
-        try await Task.detached(priority: .userInitiated) {
-            CaptureSnapshot(filename: NativeCapturePublisher.basename(capturedAt) + ".png",
-                            image: image, pngData: try CaptureSnapshot.png(image))
-        }.value
+        let encode = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let png = try CaptureSnapshot.png(image)
+            try Task.checkCancellation()
+            return CaptureSnapshot(filename: NativeCapturePublisher.basename(capturedAt) + ".png",
+                                   image: image, pngData: png)
+        }
+        return try await withTaskCancellationHandler { try await encode.value } onCancel: { encode.cancel() }
+    }
+
+    /// Immediate actions receive the encoded capture before it enters the watched directory.
+    @MainActor func deliverAndPublish(in folder: URL, deliver: (CaptureSnapshot) -> Void) async throws -> URL {
+        let snapshot = try await snapshot()
+        try Task.checkCancellation()
+        deliver(snapshot)
+
+        let publication = Task.detached(priority: .userInitiated) {
+            try NativeCapturePublisher.publish(snapshot, frame: self, in: folder)
+        }
+        do {
+            return try await withTaskCancellationHandler { try await publication.value } onCancel: { publication.cancel() }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw NativeCapturePublicationFailure(cause: error)
+        }
     }
 }
 
@@ -124,6 +167,11 @@ final class NativeCaptureEngine {
     private var operation: Task<NativeCaptureFrame, Error>?
     private let picker = NativeCapturePicker()
     private var previousArea: PreviousCaptureArea?
+    private let authorize: () -> Bool
+
+    init(authorize: @escaping () -> Bool = { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() }) {
+        self.authorize = authorize
+    }
     var hasPreviousArea: Bool { previousArea != nil }
 
     func cancel() {
@@ -136,7 +184,7 @@ final class NativeCaptureEngine {
         guard CapturePreferences.delays.contains(delay) else { throw BridgeError(message: "Choose a 3, 5, or 10 second timer.") }
         let savedArea = reuseArea ? previousArea : nil
         if reuseArea && (mode != .area || savedArea == nil) {
-            throw BridgeError(message: "Capture an area before using Capture Previous Area.")
+            throw NativeCaptureError.previousAreaUnavailable("Select an area to start a new capture.")
         }
         let task = Task { try await perform(mode, delay: delay, savedArea: savedArea, showCursor: showCursor) }
         operation = task
@@ -149,14 +197,13 @@ final class NativeCaptureEngine {
 
     private func perform(_ mode: NativeCaptureMode, delay: Int, savedArea: PreviousCaptureArea?, showCursor: Bool) async throws -> NativeCaptureFrame {
         // macOS displays its own consent panel. Only a capture command reaches this path.
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
-            throw BridgeError(message: "Allow ShotSense in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the staged app.")
-        }
+        guard authorize() else { throw NativeCaptureError.permissionDenied }
         let current: NSScreen?
         if let savedArea {
             current = NSScreen.screens.first { $0.shotDisplayID == savedArea.displayID }
             guard current != nil else {
-                throw BridgeError(message: "The previous display disconnected. Select the area again.")
+                previousArea = nil
+                throw NativeCaptureError.previousAreaUnavailable("The display used for the previous area disconnected.")
             }
         } else {
             current = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
@@ -179,6 +226,10 @@ final class NativeCaptureEngine {
         try Task.checkCancellation()
         let displayID = selection.displayID
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+            if savedArea != nil {
+                previousArea = nil
+                throw NativeCaptureError.previousAreaUnavailable("The display used for the previous area disconnected.")
+            }
             throw BridgeError(message: "The selected display disconnected. Capture again.")
         }
         let panelIDs = NSApp.windows.compactMap { window -> CGWindowID? in
@@ -207,7 +258,7 @@ final class NativeCaptureEngine {
         case .display, .area:
             filter = SCContentFilter(display: display, excludingWindows: content.windows.filter { excluded.contains($0.windowID) })
             if case .area(_, let rect) = selection {
-                guard CGRect(origin: .zero, size: display.frame.size).contains(rect) else {
+                guard savedArea != nil || CGRect(origin: .zero, size: display.frame.size).contains(rect) else {
                     throw BridgeError(message: "The display layout changed. Select the area again.")
                 }
                 config.sourceRect = rect
@@ -215,8 +266,13 @@ final class NativeCaptureEngine {
             } else { points = filter.contentRect.size }
         }
         let scale = CGFloat(filter.pointPixelScale)
-        if let savedArea, !savedArea.matches(displayID: displayID, frame: display.frame, scale: scale) {
-            throw BridgeError(message: "The previous display geometry changed. Select the area again.")
+        let uuid = CGDisplayCreateUUIDFromDisplayID(displayID).flatMap {
+            UUID(uuidString: CFUUIDCreateString(nil, $0.takeRetainedValue()) as String)
+        }
+        let rotation = CGDisplayRotation(displayID)
+        if let savedArea, !savedArea.matches(displayID: displayID, uuid: uuid, frame: display.frame, scale: scale, rotation: rotation) {
+            previousArea = nil
+            throw NativeCaptureError.previousAreaUnavailable("The display layout or scaling changed since the previous capture.")
         }
         config.width = max(1, Int((points.width * scale).rounded()))
         config.height = max(1, Int((points.height * scale).rounded()))
@@ -229,7 +285,10 @@ final class NativeCaptureEngine {
         let completedAt = ProcessInfo.processInfo.systemUptime
         try Task.checkCancellation()
         if case .area(_, let rect) = selection {
-            previousArea = PreviousCaptureArea(displayID: displayID, displayFrame: display.frame, scale: scale, rect: rect)
+            previousArea = uuid.map {
+                PreviousCaptureArea(displayID: displayID, displayUUID: $0, displayFrame: display.frame,
+                                    scale: scale, rotation: rotation, rect: rect)
+            }
         }
         return NativeCaptureFrame(image: image, capturedAt: capturedAt, completedAt: completedAt, selectionCompletedAt: selectedAt,
                                   displayID: displayID, sourceApp: app, attribution: attribution, mode: mode)

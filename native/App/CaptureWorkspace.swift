@@ -28,6 +28,8 @@ import Combine
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         NotificationCenter.default.addObserver(self, selector: #selector(stop), name: NSApplication.willTerminateNotification, object: nil)
         statusItem = item
+        item.button?.title = "ShotSense"
+        item.button?.imagePosition = .imageOnly
         item.button?.image = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "ShotSense")
         item.button?.setAccessibilityLabel("ShotSense")
         item.button?.toolTip = "ShotSense"
@@ -113,31 +115,39 @@ import Combine
         nextDelay = nil
         CaptureOverlay.shared.suspendForCapture()
         Task {
-            defer { busy = false }
+            var reselect = false
+            defer {
+                busy = false
+                if reselect { capture(.area, action: action) }
+            }
             do {
                 let frame = try await engine.capture(mode, delay: seconds, reuseArea: reuseArea, showCursor: showCursor)
                 let token = AppLifecycle.shared.beginExport()
                 defer { AppLifecycle.shared.endExport(token) }
-                let snapshot = try await frame.snapshot()
-                let screen = NSScreen.screens.first { $0.shotDisplayID == frame.displayID }
-                preview(snapshot, screen: screen, started: frame.selectionCompletedAt, visible: afterCapture == .preview)
-                switch afterCapture {
-                case .preview: break
-                case .copy: QuickActions.shared.copyImage(snapshot: snapshot)
-                case .annotate: edit(snapshot)
-                case .pin: QuickActions.shared.pin(snapshot: snapshot)
-                }
-                do {
-                    _ = try await Task.detached(priority: .userInitiated) {
-                        try NativeCapturePublisher.publish(snapshot, frame: frame, in: folder)
-                    }.value
-                } catch {
-                    CaptureOverlay.shared.restore()
-                    alert(BridgeError(message: "The screenshot is available in the preview. Use Save to keep a copy. Publication failed. " + error.localizedDescription))
-                    return
+                _ = try await frame.deliverAndPublish(in: folder) { snapshot in
+                    let screen = NSScreen.screens.first { $0.shotDisplayID == frame.displayID }
+                    preview(snapshot, screen: screen, started: frame.selectionCompletedAt, visible: afterCapture == .preview)
+                    switch afterCapture {
+                    case .preview: break
+                    case .copy: QuickActions.shared.copyImage(snapshot: snapshot)
+                    case .annotate: edit(snapshot)
+                    case .pin: QuickActions.shared.pin(snapshot: snapshot)
+                    }
                 }
                 await model.refresh()
                 refreshRecent()
+            } catch let error as NativeCapturePublicationFailure {
+                CaptureOverlay.shared.restore()
+                alert(BridgeError(message: "The screenshot is available in the preview. Use Save to keep a copy. Publication failed. " + error.localizedDescription))
+            } catch NativeCaptureError.previousAreaUnavailable(let message) {
+                CaptureOverlay.shared.resumeAfterCapture()
+                let panel = NSAlert()
+                panel.messageText = "Select the Capture Area Again"
+                panel.informativeText = message
+                panel.addButton(withTitle: "Select Area…")
+                panel.addButton(withTitle: "Cancel")
+                NSApp.activate()
+                reselect = panel.runModal() == .alertFirstButtonReturn
             } catch {
                 CaptureOverlay.shared.resumeAfterCapture()
                 if !(error is CancellationError) { alert(error) }

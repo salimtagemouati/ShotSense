@@ -51,9 +51,21 @@ struct CaptureShortcutsHarness {
         precondition(manager.selections[.window] == key && manager.feedback[.window] == nil)
         manager.set(0, for: .window)
         precondition(prefs.integer(forKey: "capture.shortcut.window") == 0)
+        for action in [CaptureShortcutAction.areaCopy, .previousArea] {
+            precondition(prefs.object(forKey: "capture.shortcut.\(action.rawValue)") == nil)
+            manager.set(key, for: action)
+            precondition(manager.selections[action] == key)
+            id.id = action.eventID
+            precondition(SetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                           MemoryLayout<EventHotKeyID>.size, &id) == noErr)
+            precondition(SendEventToEventTarget(event, GetApplicationEventTarget()) == noErr)
+            await Task.yield()
+            precondition(invoked.last == action)
+            manager.set(0, for: action)
+        }
         prefs.set(-4, forKey: "capture.shortcut.fullscreen")
         manager.start { _ in }
         precondition(prefs.integer(forKey: "capture.shortcut.fullscreen") == 0)
-        print("PASS: default Off, invalid input, Carbon registration, duplicate rejection, app-target event dispatch, preference restore, release/rebind, corrupt preference recovery")
+        print("PASS: default Off, invalid input, Carbon registration, duplicate rejection, app-target area, copy and previous-area event dispatch, preference restore, release/rebind, corrupt preference recovery")
     }
 }
