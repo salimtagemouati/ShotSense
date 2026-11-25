@@ -23,6 +23,7 @@ def parser():
     q=sub.add_parser('inspect');q.add_argument('file_id',type=int)
     q=sub.add_parser('recognized-text');q.add_argument('file_id',type=int)
     q=sub.add_parser('library');q.add_argument('--include-status',action='store_true');q.add_argument('--query',default='');q.add_argument('--scope',choices=['all','attention','pending'],default='all');q.add_argument('--category',default='');q.add_argument('--limit',type=int,default=100);q.add_argument('--offset',type=int,default=0)
+    q.add_argument('--live-only',action='store_true')
     for command in ('retry','cancel'):
         q=sub.add_parser(command);q.add_argument('file_id',type=int)
     q=sub.add_parser('undo');q.add_argument('journal_id',type=int,nargs='?')
@@ -67,7 +68,7 @@ def main():
         if args.command=='inspect':
             print(json.dumps(library.inspect(config,args.file_id)));return 0
         if args.command=='library':
-            page=library.listing(config,args.query,args.scope,args.category,args.limit,args.offset)
+            page=library.listing(config,args.query,args.scope,args.category,args.limit,args.offset,args.live_only)
             result={'page':page,'health':library.status(config,args.config)} if args.include_status else page
             print(json.dumps(result));return 0
         if args.command=='status':

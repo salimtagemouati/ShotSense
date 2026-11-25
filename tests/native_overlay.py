@@ -6,8 +6,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="shotsense-overlay-tests-") as temp:
     binary = Path(temp) / "overlay-tests"
-    sources = [root / "native/App" / (name + ".swift") for name in (
-        "AppLifecycle", "Models", "AnnotationDocument", "AnnotationExport", "AnnotationEditor", "CaptureSnapshot", "QuickActions", "CaptureOverlay")]
+    sources = sorted(path for path in (root / "native/App").glob("*.swift") if path.name != "ShotSenseApp.swift")
     subprocess.run(["xcrun", "swiftc", "-swift-version", "5", "-parse-as-library", *map(str, sources),
                     str(root / "tests/OverlayHarness.swift"), "-o", str(binary)], check=True, timeout=120)
     subprocess.run([str(binary)], check=True, timeout=30)

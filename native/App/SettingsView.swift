@@ -31,11 +31,8 @@ struct SettingsView: View {
                     .frame(width: 38, height: 38)
                     .background(.blue.gradient, in: RoundedRectangle(cornerRadius: 10))
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("ShotSense").font(.headline)
-                    Text("Settings").foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 22)
+                Text("ShotSense").font(.headline).lineLimit(1).fixedSize()
+                Spacer(minLength: 18)
                 Picker("Settings category", selection: $page) {
                     ForEach(SettingsPage.allCases) { page in
                         Text(page.rawValue).tag(page)
@@ -82,6 +79,7 @@ struct SettingsView: View {
                     }
                 }
                 .formStyle(.grouped)
+                .frame(maxHeight: .infinity)
             }
         } else {
             Form {
@@ -94,6 +92,7 @@ struct SettingsView: View {
                 }
             }
             .formStyle(.grouped)
+            .frame(maxHeight: .infinity)
             .id(page)
         }
     }

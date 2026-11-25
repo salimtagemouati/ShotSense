@@ -23,6 +23,7 @@ struct Capture: Decodable, Identifiable, Hashable {
         case "undone": return "Original name restored"
         case "cancelled": return "Processing cancelled"
         case "missing": return "File unavailable"
+        case "unindexed": return "On disk"
         case "analyzed": return "Ready to organize"
         default: return attempts > 0 ? "Waiting to retry" : "Processing"
         }
@@ -184,7 +185,7 @@ enum AppAppearance {
         generation+=1;let ticket=generation
         loading=true
         let offset=more ? items.count : 0
-        let args=["library","--include-status","--query=\(query)","--scope",scope,"--category",category,"--offset",String(offset)]
+        let args=["library","--live-only","--include-status","--query=\(query)","--scope",scope,"--category",category,"--offset",String(offset)]
         do {
             let data=try await bridge.run(args)
             let response=try JSONDecoder().decode(LibraryRefresh.self,from:data)
@@ -226,6 +227,7 @@ enum AppAppearance {
     func saveCopy(_ item:Capture) async {await withSnapshot(item) {QuickActions.shared.saveCopy(snapshot:$0)}}
     func copyImage(_ item:Capture) async {await withSnapshot(item) {QuickActions.shared.copyImage(snapshot:$0);notice="Image copied. Paste it into another app."}}
     func copyRecognizedText(_ item:Capture) async {
+        guard item.id > 0 else { return }
         do {
             let data=try await bridge.run(["recognized-text",String(item.id)])
             let text=try JSONDecoder().decode(RecognizedText.self,from:data)

@@ -17,6 +17,9 @@ import Combine
     private var recent: [(Capture, NSImage?)] = []
     private var refreshing = false
     private var observingLibrary: AnyCancellable?
+    private var observingFolder: AnyCancellable?
+    private var folderMonitor: DispatchSourceFileSystemObject?
+    private var folderRefresh: Task<Void, Never>?
     private var tracking = false
     private var lastRecentFetch: ContinuousClock.Instant?
     private var menuUpdates: [() -> Void] = []
@@ -70,6 +73,12 @@ import Combine
             }
         } else if model.bridge.fixture, (try? destination(model.bridge)) != nil { startWorker(model) }
         observingLibrary = model.$items.removeDuplicates().sink { [weak self] _ in self?.refreshRecent() }
+        observingFolder = model.$health.map { health in
+            health.flatMap { $0.folder_available ? $0.folder : nil }
+        }.removeDuplicates().sink { [weak self, weak model] path in
+            guard let self, let model else { return }
+            self.watchLibraryFolder(path, model: model)
+        }
     }
 
     func reopenLibrary() { openLibrary?() }
@@ -134,8 +143,40 @@ import Combine
     @objc func stop() {
         engine.cancel()
         extendedPicker.cancel()
+        folderMonitor?.cancel()
+        folderRefresh?.cancel()
         if let worker, worker.isRunning { worker.terminate() }
         CaptureShortcuts.shared.stop()
+    }
+
+    private func watchLibraryFolder(_ path: String?, model: LibraryModel) {
+        folderMonitor?.cancel()
+        folderMonitor = nil
+        guard let path else { return }
+        let descriptor = open(path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { return }
+        let monitor = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor,
+                                                                eventMask: [.write, .delete, .rename], queue: .main)
+        monitor.setCancelHandler { close(descriptor) }
+        monitor.setEventHandler { [weak self, weak model] in
+            MainActor.assumeIsolated {
+                guard let self, let model else { return }
+                self.lastRecentFetch = nil
+                self.folderRefresh?.cancel()
+                self.folderRefresh = Task {
+                    do {
+                        try await Task.sleep(for: .milliseconds(250))
+                        await model.refresh()
+                        // The watcher may finish its SQLite rename transaction after the directory event.
+                        try await Task.sleep(for: .milliseconds(950))
+                        await model.refresh()
+                    } catch is CancellationError {}
+                    catch { NSLog("ShotSense could not refresh the screenshot folder: %@", error.localizedDescription) }
+                }
+            }
+        }
+        folderMonitor = monitor
+        monitor.resume()
     }
 
     func capture(_ mode: NativeCaptureMode, action: CaptureAction? = nil, reuseArea: Bool = false,
@@ -190,9 +231,10 @@ import Combine
         let folder: URL
         do { folder = try destination(model.bridge) } catch { alert(error); return }
         let action = UserDefaults.standard.string(forKey: CapturePreferences.actionKey).flatMap(CaptureAction.init) ?? .preview
+        let frontmost = NSWorkspace.shared.frontmostApplication?.localizedName
         runExtended {
             let selection = try await self.extendedPicker.select(.area, confirmation: "Use Area")
-            let frame = try await ScrollingCapture.run(selection: selection)
+            let frame = try await ScrollingCapture.run(selection: selection, sourceApp: frontmost)
             try await self.publish(frame, in: folder, action: action, model: model)
         }
     }
@@ -281,7 +323,7 @@ import Combine
         Task {
             defer { refreshing = false }
             do {
-                let data = try await bridge.run(["library", "--limit", "5"])
+                let data = try await bridge.run(["library", "--live-only", "--limit", "5"])
                 let page = try JSONDecoder().decode(LibraryPage.self, from: data)
                 lastRecentFetch = .now
                 guard page.items != recent.map(\.0) else { return }

@@ -42,7 +42,30 @@ import AppKit
 
 @MainActor final class ShotSenseDelegate: NSObject, NSApplicationDelegate {
     private var confirmingQuit = false
+    private var instanceObserver: NSObjectProtocol?
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let center = NSWorkspace.shared.notificationCenter
+        // Older retained bundles do not acquire the lease. Ask those copies to quit normally.
+        instanceObserver = center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification,
+                                               object: nil, queue: .main) { notice in
+            MainActor.assumeIsolated {
+                guard let peer = notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      peer.processIdentifier != getpid(), peer.bundleIdentifier == Bundle.main.bundleIdentifier else { return }
+                peer.terminate()
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let instanceObserver { NSWorkspace.shared.notificationCenter.removeObserver(instanceObserver) }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { CaptureWorkspace.shared.reopenLibrary() }
+        return true
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let decision = AppLifecycle.shared.quitDecision

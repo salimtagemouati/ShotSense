@@ -65,6 +65,7 @@ struct NativeCapturePublicationFailure: LocalizedError {
 }
 
 struct NativeCaptureFrame {
+    let captureID = UUID()
     let image: CGImage
     let capturedAt: Date
     let completedAt: TimeInterval
@@ -141,7 +142,8 @@ enum NativeCapturePublisher {
             guard rc == 0 else { throw systemError() }
         }
         try attribute("com.apple.metadata:kMDItemIsScreenCapture", true)
-        try attribute("local.shotsense.capture", ["capturedAt": frame.capturedAt, "mode": frame.mode.rawValue,
+        try attribute("local.shotsense.capture", ["captureID": frame.captureID.uuidString,
+                                                "capturedAt": frame.capturedAt, "mode": frame.mode.rawValue,
                                                 "sourceApp": frame.sourceApp ?? "Unknown", "attribution": frame.attribution] as [String: Any])
         guard fsync(fd) == 0 else { throw systemError() }
         let base = basename(frame.capturedAt)
@@ -202,6 +204,8 @@ final class NativeCaptureEngine {
 
     private func perform(_ mode: NativeCaptureMode, delay: Int, savedArea: PreviousCaptureArea?, showCursor: Bool,
                          reviewArea: Bool, allowWindowSwitch: Bool) async throws -> NativeCaptureFrame {
+        let front = NSWorkspace.shared.frontmostApplication
+        let inferred = front?.activationPolicy == .regular ? front?.localizedName : nil
         // macOS displays its own consent panel. Only a capture command reaches this path.
         guard authorize() else { throw NativeCaptureError.permissionDenied }
         let current: NSScreen?
@@ -227,8 +231,6 @@ final class NativeCaptureEngine {
                                                 allowWindowSwitch: allowWindowSwitch)
         }
         let selectedAt = ProcessInfo.processInfo.systemUptime
-        let front = NSWorkspace.shared.frontmostApplication
-        let inferred = front?.activationPolicy == .regular && front?.processIdentifier != getpid() ? front?.localizedName : nil
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         try Task.checkCancellation()
         let displayID = selection.displayID

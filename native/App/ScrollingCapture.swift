@@ -133,10 +133,10 @@ actor ScrollStitcher {
 
 @MainActor
 enum ScrollingCapture {
-    static func run(selection: NativeSelection) async throws -> NativeCaptureFrame {
+    static func run(selection: NativeSelection, sourceApp: String? = nil) async throws -> NativeCaptureFrame {
         let capturedAt = Date()
         let front = NSWorkspace.shared.frontmostApplication
-        let app = front?.processIdentifier != getpid() ? front?.localizedName : nil
+        let app = sourceApp ?? (front?.processIdentifier != getpid() ? front?.localizedName : nil)
         let controls = CaptureControls(title: "Scrolling Capture", primaryTitle: "Finish",
                                        optionTitle: "Auto-scroll", showsPreview: true)
         let screen = try ScreenCaptureSource.screen(for: selection)

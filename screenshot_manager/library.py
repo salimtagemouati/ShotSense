@@ -1,9 +1,11 @@
 """Read-only presentation boundary. No migrations, OCR, tags or file mutations."""
 import json
+import hashlib
 import re
 import sqlite3
 import stat
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from .engine import identity, signature
 from .lifecycle import Service
@@ -54,7 +56,48 @@ def recognized_text(config,file_id):
         return {key:row[key] for key in ('identity','signature','current_path')} | {'text':row['ocr']}
     finally:db.close()
 
-def listing(config,query='',scope='all',category='',limit=100,offset=0):
+def live_pngs(folder):
+    paths = {}
+    try:
+        for path in Path(folder).iterdir():
+            if path.name.startswith('.') or path.suffix.lower() != '.png':
+                continue
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                paths[str(path)] = (identity(info), signature(info), info.st_mtime)
+    except OSError:
+        pass
+    return paths
+
+def live_items(db, rows, folder, query, scope, category):
+    paths = live_pngs(folder)
+    def matches(row):
+        info = paths.get(row['current_path'])
+        return info is not None and info[:2] == (row['identity'], row['signature'])
+
+    items = [dict(row) for row in rows if matches(row)]
+    if scope == 'all' and not category:
+        known = {row['current_path'] for row in db.execute('SELECT current_path,identity,signature FROM files')
+                 if matches(row)}
+        tokens = re.findall(r'\w+', query.casefold())
+        for pathname, (file_id, mark, modified) in paths.items():
+            name = Path(pathname).name
+            if pathname in known or (query.strip() and (not tokens or not all(t in name.casefold() for t in tokens))):
+                continue
+            local_id = -int.from_bytes(hashlib.sha256(pathname.encode()).digest()[:7], 'big') - 1
+            items.append(dict(id=local_id, filename=name, current_path=pathname,
+                              capture_time=datetime.fromtimestamp(modified).astimezone().isoformat(),
+                              app='', category='', state='unindexed', error='', attempts=0,
+                              next_attempt=0, identity=file_id, signature=mark,
+                              analysis_method='', slug='', snippet=''))
+    if not query.strip():
+        items.sort(key=lambda item: (item['capture_time'], item['id']), reverse=True)
+    return items
+
+def listing(config,query='',scope='all',category='',limit=100,offset=0,live_only=False):
     if not 1<=limit<=200 or offset<0:raise ValueError('Invalid page size')
     if scope not in ('all','attention','pending'):raise ValueError('Invalid library filter')
     db=connect(config)
@@ -73,12 +116,18 @@ def listing(config,query='',scope='all',category='',limit=100,offset=0):
         if scope=='pending':where.append("f.state IN ('pending','analyzed')")
         if category:where.append('f.category=?');args.append(category)
         condition=' AND '.join(where)
-        total=db.execute(f'SELECT count(*) FROM files f {join} WHERE {condition}',args).fetchone()[0]
         columns='f.id,f.filename,f.current_path,f.capture_time,f.app,f.category,f.state,f.error,f.attempts,f.next_attempt,f.identity,f.signature,f.analysis_method,f.slug'
-        rows=db.execute(f'SELECT {columns},{snippet} AS snippet FROM files f {join} WHERE {condition} ORDER BY {order} LIMIT ? OFFSET ?',[*args,limit,offset]).fetchall()
+        selection=f'SELECT {columns},{snippet} AS snippet FROM files f {join} WHERE {condition} ORDER BY {order}'
+        if live_only:
+            live=live_items(db,db.execute(selection,args),config['folder'],query,scope,category)
+            total=len(live)
+            rows=live[offset:offset+limit]
+        else:
+            total=db.execute(f'SELECT count(*) FROM files f {join} WHERE {condition}',args).fetchone()[0]
+            rows=db.execute(selection+' LIMIT ? OFFSET ?',[*args,limit,offset]).fetchall()
         items=[]
         for row in rows:
-            item=dict(row);item['display_title']=display_title(row);item.pop('slug');item['available']=file_available(row,config['folder'])
+            item=dict(row);item['display_title']=display_title(row);item.pop('slug');item['available']=live_only or file_available(row,config['folder'])
             item['message']=ERRORS.get(row['error'],'Processing could not finish. The screenshot is retained; inspect the local service log.' if row['error'] else '')
             item.pop('error');items.append(item)
         categories=[r[0] for r in db.execute("SELECT DISTINCT category FROM files WHERE category!='' ORDER BY category")]

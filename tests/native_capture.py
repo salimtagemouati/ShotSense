@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
@@ -49,6 +50,7 @@ with tempfile.TemporaryDirectory(prefix='shotsense-capture-contract-') as temp:
         incoming = list(folder.glob('*.png'))
         assert len(incoming) == 3 and all(eligible(p) and screenshot_marker(p) for p in incoming)
         assert all(provenance(p)['attribution']=='verified-window-owner' for p in incoming)
+        assert all(uuid.UUID(provenance(p)['captureID']) for p in incoming)
         expected = {str(p):hashlib.sha256(p.read_bytes()).digest() for p in incoming}
         with sqlite3.connect(work/'state/metadata.sqlite') as db:
             deadline = time.monotonic()+230
@@ -64,6 +66,9 @@ with tempfile.TemporaryDirectory(prefix='shotsense-capture-contract-') as temp:
                 assert provenance(Path(new))['sourceApp']=='ShotSense Fixture'
             assert db.execute("select count(*) from journal where direction='rename'").fetchone()[0] == 3
             assert db.execute("select count(*) from files").fetchone()[0] == 3
+            for app, source, trace in db.execute("select app,app_source,decision_trace from files"):
+                assert (app, source) == ('ShotSenseFixture', 'shotsense-capture')
+                assert uuid.UUID(json.loads(trace)['shotsense_capture_id'])
         search = subprocess.check_output(cli+['search','python traceback'], text=True)
         assert all(Path(new).name in search for _,new in rows)
         print('PASS real watcher: 3 native publisher files → 3 completed renames, tags, FTS, original bytes and capture provenance retained')

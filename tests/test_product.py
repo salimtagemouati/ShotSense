@@ -58,6 +58,24 @@ class Product(unittest.TestCase):
         p,r=self.capture();self.assertTrue(library.inspect(self.config,r['id'])['available'])
         p.write_bytes(b'changed');self.assertFalse(library.inspect(self.config,r['id'])['available'])
         p.unlink();p.symlink_to(self.base/'other');self.assertFalse(library.inspect(self.config,r['id'])['available'])
+    def test_live_view_reflects_disk_without_dropping_history(self):
+        first,row=self.capture()
+        second,removed=self.capture('Screenshot 2026-10-29 at 12.01.03.png')
+        renamed=first.with_name('Manually renamed.png')
+        first.rename(renamed)
+        second.rename(self.base/second.name)
+        (self.folder/'A new unindexed image.png').write_bytes(png())
+        (self.folder/'Alias.png').symlink_to(renamed)
+        page=library.listing(self.config,limit=1,live_only=True)
+        self.assertEqual(page['total'],2)
+        self.assertTrue(page['has_more'])
+        result=library.listing(self.config,query='manually',live_only=True)['items']
+        self.assertEqual([(i['filename'],i['state']) for i in result],[('Manually renamed.png','unindexed')])
+        self.store.scan()
+        current=library.listing(self.config,live_only=True)['items']
+        self.assertEqual(next(item for item in current if item['filename']==renamed.name)['id'],row['id'])
+        self.assertIsNotNone(self.store.row(removed['id']))
+        self.assertEqual(library.listing(self.config)['total'],2)
     def test_no_private_diagnostics_in_ui(self):
         _,r=self.capture();self.store.update(r['id'],error='password PRIVATE VALUE')
         item=library.inspect(self.config,r['id']);self.assertNotIn('PRIVATE',json.dumps(item));self.assertNotIn('error',item)

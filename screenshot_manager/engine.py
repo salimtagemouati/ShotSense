@@ -24,6 +24,7 @@ from pathlib import Path
 from .naming import NATIVE, capture_time, filename, validate_template
 from .native import Native, Retryable
 from .app_history import AppHistory
+from .capture_provenance import apply_capture_context
 
 DEFAULTS={'ocr_languages':['en-US','fr-FR'],'naming_template':'{date}_{time}_{app}_{slug}','ocr_profile':'pinned','grace_seconds':5,'stable_seconds':0.75,'ocr_timeout':150,'ocr_long_side':0,'app_history_seconds':300,'model_timeout':30,'retry_seconds':[15,60,300,900],'tags':True,'foundation_models':True,'dry_run':False}
 SCHEMA='''
@@ -207,6 +208,7 @@ class Store:
         else:
             history_app=app_at_capture(stamp) if app_at_capture and state!='historical' else ''
             trace={'capture_timestamp':datetime.fromtimestamp(stamp).astimezone().isoformat(),'capture_unix':stamp,'creation_app':event_app,'history_app':history_app,'chosen_app':history_app or event_app,'chosen_source':'capture-history' if history_app else 'creation-event' if event_app else 'ocr','reason':'no-instrumented-history','pre_capture_app':None}
+        trace=apply_capture_context(trace,path,st,state)
         chosen=trace['chosen_app'];source=trace['chosen_source']
         # Optional independent measurement supplied by a local capture harness; never used to choose an app.
         context=self.config.get('capture_context_dir')

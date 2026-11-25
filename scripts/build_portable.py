@@ -15,7 +15,7 @@ import build_app
 def main():
     root=build_app.ROOT
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=build_app.BUILD / "0.6.1-staging",
+    parser.add_argument("--output", type=Path, default=build_app.BUILD / "0.6.2-staging",
                         help="Destination directory for a new signed staging app")
     output = parser.parse_args().output.resolve()
     output.mkdir(parents=True, exist_ok=True)

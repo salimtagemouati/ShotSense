@@ -1,7 +1,31 @@
 import SwiftUI
 import AppKit
 
-@main struct ShotSenseApp: App {
+@main enum ShotSenseMain {
+    @MainActor static func main() {
+        guard let identifier = Bundle.main.bundleIdentifier else { return }
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ShotSense/Instances", isDirectory: true)
+        let lease: SingleInstanceLease?
+        do {
+            lease = try SingleInstanceLease.acquire(in: directory, identifier: identifier)
+        } catch {
+            NSLog("ShotSense could not acquire its instance lock: %@", error.localizedDescription)
+            return
+        }
+        if lease == nil {
+            ShotSenseInstances.activate(ShotSenseInstances.runningPeers().first)
+            return
+        }
+        if let existing = ShotSenseInstances.runningPeers().first(where: \.isFinishedLaunching) {
+            ShotSenseInstances.activate(existing)
+            return
+        }
+        withExtendedLifetime(lease) { ShotSenseApp.main() }
+    }
+}
+
+struct ShotSenseApp: App {
     @NSApplicationDelegateAdaptor(ShotSenseDelegate.self) private var appDelegate
     @StateObject private var model=LibraryModel()
     var body: some Scene {
@@ -33,7 +57,7 @@ import AppKit
                 Button("Pin Screenshot") {if let item=model.current {Task {await model.pin(item)}}}.keyboardShortcut("p",modifiers:[.command,.shift]).disabled(model.current?.available != true || model.preparingImage)
                 Divider()
                 Button("Copy Image") {if let item=model.current {Task {await model.copyImage(item)}}}.keyboardShortcut("c",modifiers:[.command,.shift]).disabled(model.current?.available != true || model.preparingImage)
-                Button("Copy Recognized Text") {if let item=model.current {Task {await model.copyRecognizedText(item)}}}.keyboardShortcut("c",modifiers:[.command,.option]).disabled(model.current?.available != true)
+                Button("Copy Recognized Text") {if let item=model.current {Task {await model.copyRecognizedText(item)}}}.keyboardShortcut("c",modifiers:[.command,.option]).disabled(model.current?.available != true || (model.current?.id ?? 0) <= 0)
                 Button("Save Copy…") {if let item=model.current {Task {await model.saveCopy(item)}}}.keyboardShortcut("s",modifiers:[.command,.shift]).disabled(model.current?.available != true || model.preparingImage)
                 }.disabled(model.editingSession != nil)
             }
@@ -273,7 +297,7 @@ struct ScreenshotActionMenu: View {
         Button("Pin Screenshot") {Task {await model.pin(item)}}.disabled(!item.available || model.preparingImage)
         Divider()
         Button("Copy Image") {Task {await model.copyImage(item)}}.disabled(!item.available || model.preparingImage)
-        Button("Copy Recognized Text") {Task {await model.copyRecognizedText(item)}}.disabled(!item.available)
+        Button("Copy Recognized Text") {Task {await model.copyRecognizedText(item)}}.disabled(!item.available || item.id <= 0)
         Button("Save Copy…") {Task {await model.saveCopy(item)}}.disabled(!item.available || model.preparingImage)
     }
 }
