@@ -1,31 +1,20 @@
 # CleanShot X workflow parity
 
-ShotSense 0.4.0, staging build 8 and the current source snapshot. The reference is the supplied CleanShot X demonstration and public screenshot workflow. This copy carries forward the archived parity notes. Source locations and the new synthetic test results are in the audit. [CleanShot screenshots](https://cleanshot.com/screenshots) · [ShotSense audit](reports/OPEN_SOURCE_REFERENCE_AUDIT.md)
+ShotSense 0.5.0, staging build 9. The comparison uses the supplied CleanShot X settings and the audited local workflows. [CleanShot screenshots](https://cleanshot.com/screenshots) · [Open-source reference audit](reports/OPEN_SOURCE_REFERENCE_AUDIT.md) · [0.5 verification](reports/STILL_CAPTURE_ANNOTATE_RESULTS.md)
 
-| Workflow | Status | ShotSense today |
-|---|---|---|
-| Area, display, window and self-timer | Complete on tested display | ScreenCaptureKit stills at native scale, area selection, highlighted window selection, 3/5/10-second delay and cancellation. The normally launched app requires macOS capture consent. |
-| Multiple physical displays and fullscreen Spaces | Unverified | Display-local selection, disconnection handling, per-display scaling and panel placement have code and geometry coverage. Prior physical testing used one Retina display. This audit reran synthetic geometry and publication checks. |
-| Quick Access Overlay | Partial | Thumbnail, hover/focus controls, Copy, Save, Annotate, Pin, drag-out, configurable placement and dismissal. One in-memory preview can be restored. The reference also shows stacked previews. |
-| Annotation and editing | Partial | Six annotation tools, deliberate opaque redaction, backgrounds, undo/redo and flattened PNG copy, save and drag. Synthetic rendering, clipping, undo/redo and source preservation passed. Crop, numbered steps, moving or resizing existing marks and editable reopen remain open. |
-| Scrolling capture | Missing | The reference shows selecting a scroll region and reviewing a stitched preview. |
-| Screenshot history | Partial | Local searchable library, OCR and naming, native menu with five recent thumbnails. Restoring an older library capture opens a preview from its current verified file. Three concurrent synthetic publications produced three searchable, journaled copies with preserved bytes. |
-| Pinning | Implemented in source | Resizable floating panels with opacity, copy and save. Reopening the same indexed capture reuses its pin during the session. Multiple-window focus and Spaces behavior remain open for GUI verification. |
-| Recording | Missing | The reference shows GIF and video recording with size and microphone controls. |
-| Video editing | Missing | No video timeline or trimming in this release. |
-| Export and sharing | Partial | Local PNG clipboard data, exclusive file export and native drag with a file promise. The trial also exposes direct capture-and-copy and capture-and-save shortcuts. |
-| Shortcuts and automation | Partial | Three optional global capture bindings, native menu keyboard navigation and existing local organization. Global bindings start disabled. |
+| Workflow | ShotSense 0.5 |
+|---|---|
+| Area, display, window and self-timer | ScreenCaptureKit stills at native resolution, with area and window selection, a 3/5/10-second timer and cancellation. macOS capture consent is required for a real capture. |
+| Capture Area & Copy | A capture command and optional global shortcut. PNG reaches the clipboard before the one normal library publication. |
+| Capture Previous Area | A capture command and optional global shortcut. The last successful area is remembered for the session. Display identity, frame, scale and rotation are checked before reuse. An incompatible selection offers reselection. |
+| Multiple physical displays and fullscreen Spaces | Coordinate and display-change tests cover mixed-scale inputs and incompatible layouts. Physical mixed-display, unplug and fullscreen Space behavior still need acceptance. |
+| Quick Access | Floating thumbnail with Copy, Save, Annotate, Pin and drag-out, configurable placement and dismissal, and one restorable preview. Stacked previews remain outside this release. |
+| Annotation | Non-destructive crop, seven mark tools including numbered steps, canvas and list selection, move, resize, property editing and deletion. Crop, marks and background share undo/redo. Edited documents stay in memory while open. |
+| Image export | Copy, Save and Drag render the same frozen revision as an opaque-redaction-safe, flattened PNG. The original is protected against replacement. The drag starts with an icon and provides the PNG through native pasteboard and file-promise APIs. |
+| Screenshot history | Searchable local library, OCR, naming and five recent captures in the capture menu. Older screenshots can be previewed from their verified current file. |
+| Pinning | Resizable floating windows with opacity, Copy and Save. Pinning the same indexed capture reuses its window within the session. |
+| Shortcuts | Five optional capture bindings in Settings. Existing bindings are retained. New bindings default to Off. |
+| Text recognition | Indexed text can be copied with or without line breaks. On-demand recognition from an unsaved capture remains outside this milestone. |
+| Scrolling capture, recording and video editing | Outside ShotSense 0.5. |
 
-## Installed trial reference
-
-The prior observed CleanShot X 5.0.2 UI on this Mac exposes **After Capture** in General preferences, with separate columns for screenshots and recordings. The visible choices include showing Quick Access and opening Annotate. This lets someone set their usual destination once and choose a different action for an individual capture.
-
-The supplied settings screenshots show three local interactions worth distinguishing when comparing builds. The installed version was confirmed from its bundle metadata in this audit. This audit used those observations and bundle metadata without interacting with the app.
-
-| Interaction | CleanShot X trial | ShotSense 0.4 |
-|---|---|---|
-| Capture an area and immediately paste it | A searchable shortcut list includes “Capture Area & Copy to Clipboard” alongside Save, Annotate and Pin variants. | Capture Area opens a preview. Copy there puts the image on the clipboard. |
-| Copy text from the screen | Capture Text has separate shortcuts to preserve or remove line breaks. | The organizer recognizes text in saved images for library search. |
-| Capture the same rectangle again | Capture Previous Area is a separate shortcut action. | Starting another area capture opens the selection tool again. |
-
-**Next milestone.** Still Capture and Annotate adds crop, mark selection and adjustment, numbered steps, responsive drag-out, Capture Area & Copy and Capture Previous Area. Validate distribution identity and capture behavior on a second physical display before release. Acceptance requires a normally launched authorized fixture bundle to capture the intended window or area at native scale, retain the last preview across Spaces, recover from disconnection and produce one searchable library row per saved capture. Exercise keyboard-only restore, VoiceOver and a Finder file-promise drop in the same pass. Scrolling capture follows as a manual, fixture-tested workflow.
+Artwork and implementation are original to ShotSense. BetterShot and Snapzy informed the interaction design. [BetterShot editor reference](https://github.com/KartikLabhshetwar/better-shot/blob/0e005e9ce4bcf0c35f6672367e659039bbb85f90/Sources/BetterShot/AnnoEditorInteraction.swift) · [Snapzy drag reference](https://github.com/andynvt/snapzy/blob/dec0e794503c3595ee2fe3462aafe5effa70f966/Snapzy/Features/Annotate/Components/AnnotateDragHandleView.swift)
