@@ -87,10 +87,11 @@ struct NativeCaptureFrame {
     }
 
     /// Immediate actions receive the encoded capture before it enters the watched directory.
-    @MainActor func deliverAndPublish(in folder: URL, deliver: (CaptureSnapshot) -> Void) async throws -> URL {
+    @MainActor func deliverAndPublish(in folder: URL, deliver: (CaptureSnapshot) async -> Void) async throws -> URL {
         let snapshot = try await snapshot()
         try Task.checkCancellation()
-        deliver(snapshot)
+        await deliver(snapshot)
+        try Task.checkCancellation()
 
         let publication = Task.detached(priority: .userInitiated) {
             try NativeCapturePublisher.publish(snapshot, frame: self, in: folder)

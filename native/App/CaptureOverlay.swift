@@ -46,6 +46,26 @@ enum OverlayLayout {
         return CGRect(x: right ? available.maxX - width : available.minX,
                       y: top ? available.maxY - height : available.minY, width: width, height: height)
     }
+
+    /// The first frame is the most recent capture and sits visually above the others.
+    static func stack(images: [CGSize], visible: CGRect, corner: OverlayCorner, size: OverlaySize) -> [CGRect] {
+        let preferred = images.map { frame(image: $0, visible: visible, corner: corner, size: size) }
+        guard let first = preferred.first else { return [] }
+        let margin = min(18, max(0, min(visible.width, visible.height) / 12))
+        let gap = min(8, visible.height / 20)
+        let totalGap = gap * CGFloat(preferred.count - 1)
+        let budget = max(1, visible.height - 2 * margin - totalGap)
+        let totalHeight = preferred.reduce(CGFloat.zero) { $0 + $1.height }
+        let scale = min(1, budget / totalHeight)
+        let top = corner == .topLeft || corner == .topRight
+        var edge = top ? first.maxY : first.minY + totalHeight * scale + totalGap
+        return preferred.map { rect in
+            let height = rect.height * scale
+            edge -= height
+            defer { edge -= gap }
+            return CGRect(x: rect.minX, y: edge, width: rect.width, height: height)
+        }
+    }
 }
 
 /// Accumulate only the time a preview is visible and idle. Tracking updates can arrive repeatedly.
@@ -72,17 +92,42 @@ struct OverlayLifetime {
 
 /// Snapshot bytes stay available to the receiver even after this preview closes or the watcher renames the file.
 enum CaptureOverlayDrag {
-    @MainActor static func writer(for snapshot: CaptureSnapshot) -> NSFilePromiseProvider {
-        let source = FrozenPNGPromise(snapshot)
+    static func prepareFile(for snapshot: CaptureSnapshot, root: URL? = nil) throws -> URL {
+        let cache = root ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ShotSense/Quick Access Drops", isDirectory: true)
+        let folder = cache.appendingPathComponent(snapshot.id.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let url = folder.appendingPathComponent(filename(for: snapshot))
+        if FileManager.default.fileExists(atPath: url.path) {
+            guard try Data(contentsOf: url, options: .mappedIfSafe) == snapshot.pngData else {
+                throw BridgeError(message: "The prepared Quick Access file changed.")
+            }
+        } else {
+            try SnapshotExport.write(snapshot.pngData, to: url)
+        }
+        return url
+    }
+
+    private static func filename(for snapshot: CaptureSnapshot) -> String {
+        ((snapshot.filename as NSString).lastPathComponent as NSString).deletingPathExtension + ".png"
+    }
+
+    @MainActor static func writer(for snapshot: CaptureSnapshot, file: URL? = nil) -> NSFilePromiseProvider {
+        let source = FrozenPNGPromise(snapshot, file: file)
         let provider = PNGPromiseProvider(fileType: UTType.png.identifier, delegate: source)
         provider.userInfo = source // AppKit's delegate reference is weak.
         return provider
     }
     private final class PNGPromiseProvider: NSFilePromiseProvider {
         override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
-            super.writableTypes(for: pasteboard) + [.png]
+            let representations = super.writableTypes(for: pasteboard) + [.png]
+            return (userInfo as? FrozenPNGPromise)?.file == nil ? representations : [.fileURL] + representations
         }
         override func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
+            if type == .fileURL, let url = (userInfo as? FrozenPNGPromise)?.file {
+                return (url as NSURL).pasteboardPropertyList(forType: type)
+            }
             if type == .png { return (userInfo as? FrozenPNGPromise)?.data }
             return super.pasteboardPropertyList(forType: type)
         }
@@ -91,14 +136,16 @@ enum CaptureOverlayDrag {
         let data: Data
         let filename: String
         let original: URL?
+        let file: URL?
         static let queue: OperationQueue = {
             let queue = OperationQueue()
             queue.maxConcurrentOperationCount = 2
             return queue
         }()
-        init(_ snapshot: CaptureSnapshot) {
+        init(_ snapshot: CaptureSnapshot, file: URL?) {
             data = snapshot.pngData; original = snapshot.sourceURL
-            filename = ((snapshot.filename as NSString).lastPathComponent as NSString).deletingPathExtension + ".png"
+            filename = CaptureOverlayDrag.filename(for: snapshot)
+            self.file = file
         }
         func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue { Self.queue }
         func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String { filename }
@@ -115,20 +162,28 @@ private final class PreviewPanel: NSPanel {
 }
 
 @MainActor final class CaptureOverlay: NSObject, ObservableObject, NSWindowDelegate {
+    private struct Entry {
+        let snapshot: CaptureSnapshot
+        let file: URL?
+    }
+
     static let shared = CaptureOverlay()
     @Published private(set) var canRestore = false
     private let panel = PreviewPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-    private var snapshot: CaptureSnapshot?
-    private var recent: [CaptureSnapshot] = []
+    private let stack = PreviewStack()
+    private var recent: [Entry] = []
+    private var displayed = Set<UUID>()
     private var targetDisplay: CGDirectDisplayID?
     private var presentationDisplay: CGDirectDisplayID?
     private var annotate: ((CaptureSnapshot) -> Void)?
     private var timeout: Task<Void, Never>?
     private var lifetime = OverlayLifetime()
     private var suspendedVisible = false
+    private var pressed = false
     private var dragging = false
+    var hasActiveGesture: Bool { pressed || dragging }
+    private var presentationRevision = 0
     private(set) var lastPresentationMilliseconds: Double?
-    private var card: PreviewCard? { panel.contentView as? PreviewCard }
     private var enlarged: LargeCapturePanel?
 
     override init() {
@@ -139,49 +194,48 @@ private final class PreviewPanel: NSPanel {
         panel.level = .floating; panel.sharingType = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.isFloatingPanel = true; panel.delegate = self
+        panel.becomesKeyOnlyIfNeeded = true
         panel.title = "Quick Access Preview"
+        panel.contentView = stack
         NotificationCenter.default.addObserver(self, selector: #selector(layoutChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(defaultsChanged), name: UserDefaults.didChangeNotification, object: nil)
     }
 
     func show(snapshot: CaptureSnapshot, on screen: NSScreen?, capturedAtUptime: TimeInterval?, visible: Bool = true,
-              annotate: @escaping (CaptureSnapshot) -> Void) {
+              dragFile: URL? = nil, annotate: @escaping (CaptureSnapshot) -> Void) {
         timeout?.cancel()
-        self.snapshot = snapshot; self.annotate = annotate; suspendedVisible = false; dragging = false
-        targetDisplay = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
-        recent.removeAll { $0.pinKey == snapshot.pinKey }
-        recent.insert(snapshot, at: 0)
+        if !suspendedVisible && (!panel.isVisible || panel.ignoresMouseEvents) { displayed.removeAll() }
+        self.annotate = annotate
+        suspendedVisible = false
+        targetDisplay = screen?.shotDisplayID
+        recent.removeAll { $0.snapshot.pinKey == snapshot.pinKey }
+        recent.insert(Entry(snapshot: snapshot, file: dragFile), at: 0)
         var remainingBytes = 192 * 1024 * 1024
-        recent = Array(recent.prefix(3).prefix { item in
+        recent = Array(recent.prefix(3).prefix { entry in
+            let item = entry.snapshot
             remainingBytes -= item.pngData.count + item.image.bytesPerRow * item.image.height
             return remainingBytes >= 0 || item.id == snapshot.id
         })
-        makeCard(for: snapshot)
+        displayed.formIntersection(recent.map { $0.snapshot.id })
+        if visible { displayed.insert(snapshot.id) }
+        rebuild()
         canRestore = true
         lastPresentationMilliseconds = nil
-        if visible { present(focused: false) } else { hide() }
+        if visible { present(focused: false) } else { hide(animate: false) }
         if panel.isVisible, let capturedAtUptime {
-            // The synchronous AppKit draw and CA commit have completed. This is not a physical scan-out timestamp.
             lastPresentationMilliseconds = max(0, ProcessInfo.processInfo.systemUptime - capturedAtUptime) * 1000
             NSLog("ShotSense capture-to-preview %.2f ms", lastPresentationMilliseconds ?? 0)
         }
     }
 
-    private func makeCard(for snapshot: CaptureSnapshot) {
-        panel.contentView = PreviewCard(snapshot: snapshot, recent: recent, owner: self)
+    private func rebuild() {
+        stack.cards = recent.filter { displayed.contains($0.snapshot.id) }.map {
+            PreviewCard(snapshot: $0.snapshot, dragFile: $0.file, owner: self)
+        }
     }
 
-    fileprivate func selectRecent(_ snapshot: CaptureSnapshot) {
-        self.snapshot = snapshot
-        makeCard(for: snapshot)
-        lifetime.reset(seconds: dismissalSeconds)
-        layoutChanged()
-        panel.makeFirstResponder(card)
-        scheduleDismissal()
-    }
-
-    fileprivate func enlarge() {
-        guard let snapshot, let screen = panel.screen ?? NSScreen.main else { return }
+    fileprivate func enlarge(_ snapshot: CaptureSnapshot) {
+        guard let screen = panel.screen ?? NSScreen.main else { return }
         if enlarged?.isVisible == true { enlarged?.close(); return }
         let view = NSImageView()
         view.image = NSImage(cgImage: snapshot.image, size: .zero)
@@ -213,36 +267,49 @@ private final class PreviewPanel: NSPanel {
     }
 
     private func present(focused: Bool) {
-        guard snapshot != nil, !NSScreen.screens.isEmpty else { return }
+        guard !stack.cards.isEmpty, !NSScreen.screens.isEmpty else { return }
+        presentationRevision += 1
+        let newWindow = !panel.isVisible || panel.ignoresMouseEvents
         presentationDisplay = nil
         if UserDefaults.standard.bool(forKey: "shotsense.overlay.followPointer") {
-            let pointer = NSEvent.mouseLocation
-            presentationDisplay = NSScreen.screens.first { $0.frame.contains(pointer) }?
-                .deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+            presentationDisplay = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }?.shotDisplayID
         }
         lifetime.reset(seconds: dismissalSeconds)
         updateAppearance()
         layoutChanged()
+        panel.ignoresMouseEvents = false
+        let fade = newWindow && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        panel.alphaValue = fade ? 0.01 : 1
         panel.orderFrontRegardless()
+        if fade { animateAlpha(to: 1) }
         if focused {
             panel.makeKey()
-            panel.makeFirstResponder(card)
+            panel.makeFirstResponder(stack.cards.first)
         }
-        panel.contentView?.layoutSubtreeIfNeeded()
-        panel.display(); CATransaction.flush()
-        card?.refresh()
+        stack.layoutSubtreeIfNeeded()
+        panel.display()
+        CATransaction.flush()
+        stack.cards.forEach { $0.refresh() }
         scheduleDismissal()
     }
+
     @objc private func layoutChanged() {
-        guard let snapshot, let screen = NSScreen.screens.first(where: {
-            $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID == (presentationDisplay ?? targetDisplay)
-        }) ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let display = presentationDisplay ?? targetDisplay
+        guard !hasActiveGesture,
+              let screen = NSScreen.screens.first(where: { $0.shotDisplayID == display }) ??
+                NSScreen.main ?? NSScreen.screens.first else { return }
         let prefs = UserDefaults.standard
         let corner = prefs.string(forKey: "shotsense.overlay.corner").flatMap(OverlayCorner.init) ?? .bottomLeft
         let size = prefs.string(forKey: "shotsense.overlay.size").flatMap(OverlaySize.init) ?? .medium
-        panel.setFrame(OverlayLayout.frame(image: CGSize(width: snapshot.image.width, height: snapshot.image.height),
-                                           visible: screen.visibleFrame, corner: corner, size: size), display: true)
+        let frames = OverlayLayout.stack(images: stack.cards.map { CGSize(width: $0.snapshot.image.width, height: $0.snapshot.image.height) },
+                                         visible: screen.visibleFrame, corner: corner, size: size)
+        guard let union = frames.reduce(nil, { (result: CGRect?, frame) in result?.union(frame) ?? frame }) else { return }
+        panel.setFrame(union, display: true)
+        for (child, frame) in zip(stack.cards, frames) {
+            child.frame = frame.offsetBy(dx: -union.minX, dy: -union.minY)
+        }
     }
+
     private func updateAppearance() {
         switch UserDefaults.standard.string(forKey: AppAppearance.key) {
         case "dark": panel.appearance = NSAppearance(named: .darkAqua)
@@ -250,50 +317,117 @@ private final class PreviewPanel: NSPanel {
         default: panel.appearance = nil
         }
     }
+
     @objc private func defaultsChanged() {
         guard panel.isVisible else { return }
-        updateAppearance(); layoutChanged(); scheduleDismissal()
+        updateAppearance()
+        layoutChanged()
+        scheduleDismissal()
     }
 
     func suspendForCapture() {
-        suspendedVisible = suspendedVisible || panel.isVisible
+        suspendedVisible = suspendedVisible || (panel.isVisible && !panel.ignoresMouseEvents)
         enlarged?.close()
-        hide()
+        hide(animate: false)
     }
+
     func resumeAfterCapture() {
         if suspendedVisible { suspendedVisible = false; present(focused: false) }
     }
-    func restore() { if canRestore { suspendedVisible = false; present(focused: true) } }
-    fileprivate func hide() { timeout?.cancel(); panel.orderOut(nil) }
-    fileprivate func edit() { if let snapshot { hide(); annotate?(snapshot) } }
-    fileprivate func pin() { if let snapshot { QuickActions.shared.pin(snapshot: snapshot) } }
-    fileprivate func copyImage() { if let snapshot { QuickActions.shared.copyImage(snapshot: snapshot); hide() } }
-    fileprivate func save() { if let snapshot { QuickActions.shared.saveCopy(snapshot: snapshot) } }
-    fileprivate func dragState(_ state: Bool) { dragging = state; scheduleDismissal() }
-    fileprivate func dragEnded(_ operation: NSDragOperation) {
+
+    func restore() {
+        guard let last = recent.first else { return }
+        suspendedVisible = false
+        displayed.insert(last.snapshot.id)
+        rebuild()
+        present(focused: true)
+    }
+
+    fileprivate func hide(animate: Bool = true) {
+        timeout?.cancel()
+        presentationRevision += 1
+        let revision = presentationRevision
+        panel.ignoresMouseEvents = true
+        if animate, panel.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            animateAlpha(to: 0) { [weak self] in
+                guard let self, self.presentationRevision == revision else { return }
+                self.panel.orderOut(nil)
+            }
+        } else {
+            panel.orderOut(nil)
+        }
+    }
+
+    private func animateAlpha(to value: CGFloat, completion: (() -> Void)? = nil) {
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.14
+            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            panel.animator().alphaValue = value
+        } completionHandler: {
+            completion?()
+        }
+    }
+
+    fileprivate func dismiss(_ snapshot: CaptureSnapshot) {
+        displayed.remove(snapshot.id)
+        if displayed.isEmpty {
+            hide()
+        } else {
+            rebuild()
+            layoutChanged()
+            if panel.isKeyWindow { panel.makeFirstResponder(stack.cards.first) }
+            scheduleDismissal()
+        }
+    }
+    fileprivate func edit(_ snapshot: CaptureSnapshot) { dismiss(snapshot); annotate?(snapshot) }
+    fileprivate func pin(_ snapshot: CaptureSnapshot) { QuickActions.shared.pin(snapshot: snapshot) }
+    fileprivate func copyImage(_ snapshot: CaptureSnapshot) { QuickActions.shared.copyImage(snapshot: snapshot); dismiss(snapshot) }
+    fileprivate func save(_ snapshot: CaptureSnapshot) { QuickActions.shared.saveCopy(snapshot: snapshot) }
+    fileprivate func pressState(_ state: Bool) { pressed = state; scheduleDismissal() }
+    fileprivate func beginDrag() { pressed = false; dragging = true; scheduleDismissal() }
+
+    fileprivate func endDrag(_ snapshot: CaptureSnapshot, operation: NSDragOperation) {
         dragging = false
         if operation.contains(.copy), UserDefaults.standard.bool(forKey: "shotsense.overlay.closeAfterDrop") {
-            hide()
+            dismiss(snapshot)
         } else {
             scheduleDismissal()
         }
     }
+
     fileprivate func interactionChanged() { scheduleDismissal() }
     private var dismissalSeconds: TimeInterval {
         let seconds = UserDefaults.standard.object(forKey: "shotsense.overlay.seconds") as? Int ?? 8
         return Double(max(0, min(3600, seconds)))
     }
+
     fileprivate func scheduleDismissal() {
         timeout?.cancel()
-        let held = !panel.isVisible || panel.isKeyWindow || card?.hovered == true || dragging || NSWorkspace.shared.isVoiceOverEnabled
+        let held = !panel.isVisible || panel.ignoresMouseEvents || panel.isKeyWindow || hasActiveGesture ||
+            stack.cards.contains(where: \.hovered) || NSWorkspace.shared.isVoiceOverEnabled
         guard let interval = lifetime.update(seconds: dismissalSeconds, held: held, now: ProcessInfo.processInfo.systemUptime) else { return }
         timeout = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000)) } catch { return }
-            self?.hide()
+            do { try await Task.sleep(for: .seconds(interval)) } catch { return }
+            guard let self else { return }
+            self.displayed.removeAll()
+            self.hide()
         }
     }
-    func windowDidBecomeKey(_ notification: Notification) { card?.refresh(); scheduleDismissal() }
-    func windowDidResignKey(_ notification: Notification) { card?.refresh(); scheduleDismissal() }
+    func windowDidBecomeKey(_ notification: Notification) { stack.cards.forEach { $0.refresh() } }
+    func windowDidResignKey(_ notification: Notification) { stack.cards.forEach { $0.refresh() } }
+}
+
+@MainActor private final class PreviewStack: NSView {
+    var cards: [PreviewCard] = [] {
+        didSet {
+            oldValue.forEach { $0.removeFromSuperview() }
+            cards.forEach { addSubview($0) }
+        }
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === self ? nil : hit
+    }
 }
 
 private final class LargeCapturePanel: NSPanel {
@@ -310,173 +444,188 @@ private final class LargeCapturePanel: NSPanel {
 
 @MainActor private final class PreviewCard: NSView, NSDraggingSource {
     let snapshot: CaptureSnapshot
-    weak var owner: CaptureOverlay?
+    private let dragFile: URL?
+    private weak var owner: CaptureOverlay?
     private let picture = NSImageView()
-    private let tint = NSVisualEffectView()
+    private let scrim = NSVisualEffectView()
     private let pinButton = NSButton()
     private let closeButton = NSButton()
     private let editButton = NSButton()
     private let copyButton = NSButton()
     private let saveButton = NSButton()
     private let enlargeButton = NSButton()
-    private let recent: [CaptureSnapshot]
-    private var thumbnails: [NSButton] = []
-    private var controls: [NSButton] { [copyButton, saveButton, editButton, pinButton, enlargeButton, closeButton] }
+    private var controls: [NSButton] { [editButton, pinButton, enlargeButton, closeButton, copyButton, saveButton] }
     private var tracking: NSTrackingArea?
     private(set) var hovered = false
     private var down: NSPoint?
     private var swipeDistance: CGFloat = 0
 
-    init(snapshot: CaptureSnapshot, recent: [CaptureSnapshot], owner: CaptureOverlay) {
-        self.snapshot = snapshot; self.owner = owner
-        self.recent = recent
+    init(snapshot: CaptureSnapshot, dragFile: URL?, owner: CaptureOverlay) {
+        self.snapshot = snapshot
+        self.dragFile = dragFile
+        self.owner = owner
         super.init(frame: .zero)
-        wantsLayer = true; layer?.cornerCurve = .continuous; layer?.cornerRadius = 14
-        layer?.masksToBounds = true; layer?.borderWidth = 1
-        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        wantsLayer = true
+        layer?.cornerCurve = .continuous
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = true
+        layer?.borderWidth = 1
         picture.image = NSImage(cgImage: snapshot.image, size: .zero)
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.setAccessibilityLabel("Screenshot preview, \(snapshot.filename)")
         addSubview(picture)
-        tint.material = .popover
-        tint.blendingMode = .withinWindow
-        tint.state = .active
-        addSubview(tint)
-        setUp(pinButton, "pin", "Pin to Screen", #selector(pin))
-        setUp(closeButton, "xmark", "Close Preview", #selector(closePreview))
-        setUp(editButton, "pencil.tip", "Annotate", #selector(edit))
-        setUp(copyButton, nil, "Copy", #selector(copyShot))
-        setUp(saveButton, "square.and.arrow.down", "Save", #selector(saveShot))
-        setUp(enlargeButton, "arrow.up.left.and.arrow.down.right", "Enlarge Preview (Space)", #selector(enlarge))
-        if recent.count > 1 {
-            for (index, item) in recent.enumerated() {
-                let button = NSButton(image: NSImage(cgImage: item.image, size: .zero), target: self, action: #selector(switchPreview(_:)))
-                button.imageScaling = .scaleProportionallyUpOrDown
-                button.isBordered = false
-                button.wantsLayer = true
-                button.layer?.cornerRadius = 4
-                button.layer?.masksToBounds = true
-                button.layer?.borderWidth = item.id == snapshot.id ? 2 : 0
-                button.layer?.borderColor = NSColor.controlAccentColor.cgColor
-                button.tag = index
-                button.toolTip = "Recent capture \(index + 1)"
-                button.setAccessibilityLabel("Recent capture \(index + 1), \(item.filename)")
-                addSubview(button)
-                thumbnails.append(button)
-            }
-        }
-        let focusOrder = controls + thumbnails
-        nextKeyView = focusOrder.first
-        for i in focusOrder.indices { focusOrder[i].nextKeyView = focusOrder[(i+1) % focusOrder.count] }
+        scrim.material = .hudWindow
+        scrim.blendingMode = .withinWindow
+        scrim.state = .active
+        addSubview(scrim)
+        setUp(editButton, icon: "pencil.tip", label: "Annotate", action: #selector(edit))
+        setUp(pinButton, icon: "pin", label: "Pin to Screen", action: #selector(pin))
+        setUp(enlargeButton, icon: "arrow.up.left.and.arrow.down.right", label: "Enlarge Preview (Space)", action: #selector(enlarge))
+        setUp(closeButton, icon: "xmark", label: "Close Preview", action: #selector(closePreview))
+        setUp(copyButton, icon: "document.on.document", label: "Copy", title: true, action: #selector(copyShot))
+        setUp(saveButton, icon: "arrow.down.to.line", label: "Save", title: true, action: #selector(saveShot))
+        nextKeyView = controls.first
+        for i in controls.indices { controls[i].nextKeyView = controls[(i + 1) % controls.count] }
         setAccessibilityElement(false)
+        restyle()
         refresh()
     }
+
     required init?(coder: NSCoder) { nil }
     override var acceptsFirstResponder: Bool { true }
+    override var needsPanelToBecomeKey: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    private func setUp(_ button: NSButton, _ icon: String?, _ label: String, _ action: Selector) {
+
+    private func setUp(_ button: NSButton, icon: String, label: String, title: Bool = false, action: Selector) {
         button.bezelStyle = .rounded
-        if let icon {
-            button.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
-            button.title = ""; button.imagePosition = .imageOnly
-        } else { button.title = label; button.font = .systemFont(ofSize: 12, weight: .semibold) }
         button.isBordered = false
+        button.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+        button.title = title ? label : ""
+        button.imagePosition = title ? .imageLeading : .imageOnly
+        button.font = .systemFont(ofSize: 12, weight: .semibold)
+        button.controlSize = .small
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
         button.wantsLayer = true
         button.layer?.cornerRadius = 6
-        button.layer?.cornerCurve = .continuous
-        button.controlSize = .regular; button.toolTip = label; button.setAccessibilityLabel(label)
-        button.target = self; button.action = action
+        button.target = self
+        button.action = action
         addSubview(button)
     }
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-            layer?.borderColor = NSColor.separatorColor.cgColor
-            for control in controls {
-                control.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-                control.contentTintColor = .labelColor
-            }
+
+    private func restyle() {
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.084, alpha: 1).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.2).cgColor
+        for control in controls {
+            control.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+            control.contentTintColor = .white
+            control.appearance = NSAppearance(named: .darkAqua)
         }
+        copyButton.layer?.backgroundColor = NSColor(calibratedRed: 0.25, green: 0.49, blue: 0.85, alpha: 1).cgColor
     }
+
     override func layout() {
         super.layout()
-        let historyHeight: CGFloat = thumbnails.isEmpty ? 0 : 25
-        let controlsHeight: CGFloat = 32
-        picture.frame = CGRect(x: 3, y: controlsHeight + historyHeight, width: max(0, bounds.width - 6),
-                               height: max(0, bounds.height - controlsHeight - historyHeight - 3))
-        tint.frame = CGRect(x: 0, y: 0, width: bounds.width, height: controlsHeight + historyHeight)
-        for (index, thumbnail) in thumbnails.enumerated() {
-            thumbnail.frame = CGRect(x: 8 + CGFloat(index) * 35, y: 4, width: 31, height: 19)
-        }
-        let buttonWidth = max(10, min(28, (bounds.width - 62) / 5))
-        var x: CGFloat = 6
-        for button in controls {
-            let width = button === copyButton ? 45 : buttonWidth
-            button.frame = CGRect(x: x, y: 4 + historyHeight, width: width, height: 24)
-            x += width + 2
-        }
+        picture.frame = bounds.insetBy(dx: 1, dy: 1)
+        scrim.frame = bounds
+        let inset: CGFloat = 8
+        let control: CGFloat = 24
+        let top = max(inset, bounds.height - control - inset)
+        editButton.frame = CGRect(x: inset, y: top, width: control, height: control)
+        pinButton.frame = CGRect(x: inset + control + 5, y: top, width: control, height: control)
+        closeButton.frame = CGRect(x: bounds.width - inset - control, y: top, width: control, height: control)
+        enlargeButton.frame = CGRect(x: bounds.width - inset - 2 * control - 5, y: top, width: control, height: control)
+        let rowWidth = min(142, max(64, bounds.width - 2 * inset))
+        let buttonWidth = (rowWidth - 6) / 2
+        let leading = (bounds.width - rowWidth) / 2
+        copyButton.frame = CGRect(x: leading, y: inset, width: buttonWidth, height: 25)
+        saveButton.frame = CGRect(x: leading + buttonWidth + 6, y: inset, width: buttonWidth, height: 25)
     }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
         let area = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited], owner: self, userInfo: nil)
-        addTrackingArea(area); tracking = area
-        if let window { hovered = bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)); refresh() }
+        addTrackingArea(area)
+        tracking = area
+        if let window {
+            hovered = bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+            refresh()
+        }
     }
+
     func refresh() {
-        let reveal = hovered || window?.isKeyWindow == true || NSWorkspace.shared.isVoiceOverEnabled
-        controls.forEach { $0.alphaValue = reveal ? 1 : 0.82 }
+        let accessible = NSWorkspace.shared.isVoiceOverEnabled || (window?.isKeyWindow == true && window?.firstResponder === self)
+        let reveal = (hovered || accessible) && down == nil && owner?.hasActiveGesture != true
+        scrim.isHidden = !reveal
+        scrim.alphaValue = 0.65
+        controls.forEach { $0.isHidden = !reveal }
         owner?.interactionChanged()
     }
     override func mouseEntered(with event: NSEvent) { hovered = true; refresh() }
     override func mouseExited(with event: NSEvent) { hovered = false; refresh() }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
-        let view = super.hitTest(point)
-        if view === picture || view === tint { return self }
-        return view
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        for button in controls where !button.isHidden && button.frame.contains(local) {
+            if let target = button.hitTest(local) { return target }
+        }
+        return self
     }
+
     override func mouseDown(with event: NSEvent) {
-        window?.makeKey()
-        window?.makeFirstResponder(self)
-        if event.clickCount == 2 { owner?.enlarge() }
-        else { down = event.locationInWindow }
+        if event.clickCount == 2 {
+            owner?.enlarge(snapshot)
+        } else {
+            down = event.locationInWindow
+            owner?.pressState(true)
+            refresh()
+        }
     }
-    override func mouseUp(with event: NSEvent) { down = nil }
+
+    override func mouseUp(with event: NSEvent) {
+        down = nil
+        owner?.pressState(false)
+        refresh()
+    }
+
     override func mouseDragged(with event: NSEvent) {
-        guard let down, hypot(event.locationInWindow.x-down.x, event.locationInWindow.y-down.y) >= 3 else { return }
+        guard let down, hypot(event.locationInWindow.x - down.x, event.locationInWindow.y - down.y) >= 3 else { return }
         self.down = nil
-        let item = NSDraggingItem(pasteboardWriter: CaptureOverlayDrag.writer(for: snapshot))
+        let item = NSDraggingItem(pasteboardWriter: CaptureOverlayDrag.writer(for: snapshot, file: dragFile))
         item.setDraggingFrame(picture.frame, contents: picture.image)
-        owner?.dragState(true)
-        beginDraggingSession(with: [item], event: event, source: self)
+        owner?.beginDrag()
+        let session = beginDraggingSession(with: [item], event: event, source: self)
+        session.animatesToStartingPositionsOnCancelOrFail = true
     }
+
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-        owner?.dragEnded(operation)
+        owner?.endDrag(snapshot, operation: operation)
+        refresh()
     }
-    override func cancelOperation(_ sender: Any?) { owner?.hide() }
+    override func cancelOperation(_ sender: Any?) { owner?.dismiss(snapshot) }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 49 && event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
-            owner?.enlarge()
+            owner?.enlarge(snapshot)
         } else { super.keyDown(with: event) }
     }
     override func scrollWheel(with event: NSEvent) {
+        guard owner?.hasActiveGesture != true else { return }
         if event.phase == .began { swipeDistance = 0 }
         if event.hasPreciseScrollingDeltas && abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY),
            event.momentumPhase.isEmpty {
             swipeDistance += event.scrollingDeltaX
-            if abs(swipeDistance) >= 48 { swipeDistance = 0; owner?.hide() }
+            if abs(swipeDistance) >= 48 { swipeDistance = 0; owner?.dismiss(snapshot) }
         }
         if event.phase == .ended || event.phase == .cancelled { swipeDistance = 0 }
     }
-    @objc private func closePreview() { owner?.hide() }
-    @objc private func pin() { owner?.pin() }
-    @objc private func edit() { owner?.edit() }
-    @objc private func copyShot() { owner?.copyImage() }
-    @objc private func saveShot() { owner?.save() }
-    @objc private func enlarge() { owner?.enlarge() }
-    @objc private func switchPreview(_ sender: NSButton) {
-        if let owner, recent.indices.contains(sender.tag) { owner.selectRecent(recent[sender.tag]) }
-    }
+
+    @objc private func closePreview() { owner?.dismiss(snapshot) }
+    @objc private func pin() { owner?.pin(snapshot) }
+    @objc private func edit() { owner?.edit(snapshot) }
+    @objc private func copyShot() { owner?.copyImage(snapshot) }
+    @objc private func saveShot() { owner?.save(snapshot) }
+    @objc private func enlarge() { owner?.enlarge(snapshot) }
 }

@@ -181,7 +181,7 @@ import Combine
 
     func capture(_ mode: NativeCaptureMode, action: CaptureAction? = nil, reuseArea: Bool = false,
                  clipboardOnly: Bool = false, allowWindowSwitch: Bool = false, forceNoDelay: Bool = false) {
-        guard !busy, let model = library else { return }
+        guard !busy, !CaptureOverlay.shared.hasActiveGesture, let model = library else { return }
         let folder: URL?
         do { folder = clipboardOnly ? nil : try destination(model.bridge) } catch { alert(error); return }
         busy = true
@@ -204,8 +204,10 @@ import Combine
                 if let folder {
                     try await publish(frame, in: folder, action: afterCapture, model: model)
                 } else {
-                    QuickActions.shared.copyImage(snapshot: try await frame.snapshot())
-                    CaptureOverlay.shared.resumeAfterCapture()
+                    let snapshot = try await frame.snapshot()
+                    QuickActions.shared.copyImage(snapshot: snapshot)
+                    let screen = NSScreen.screens.first { $0.shotDisplayID == frame.displayID }
+                    await preview(snapshot, screen: screen, started: frame.selectionCompletedAt)
                 }
             } catch let error as NativeCapturePublicationFailure {
                 CaptureOverlay.shared.restore()
@@ -227,7 +229,7 @@ import Combine
     }
 
     func captureScrolling() {
-        guard !busy, let model = library else { return }
+        guard !busy, !CaptureOverlay.shared.hasActiveGesture, let model = library else { return }
         let folder: URL
         do { folder = try destination(model.bridge) } catch { alert(error); return }
         let action = UserDefaults.standard.string(forKey: CapturePreferences.actionKey).flatMap(CaptureAction.init) ?? .preview
@@ -255,7 +257,7 @@ import Combine
     }
 
     private func runExtended(_ operation: @escaping @MainActor () async throws -> Void) {
-        guard !busy else { return }
+        guard !busy, !CaptureOverlay.shared.hasActiveGesture else { return }
         busy = true
         CaptureOverlay.shared.suspendForCapture()
         let token = AppLifecycle.shared.beginExport()
@@ -284,10 +286,11 @@ import Combine
         defer { AppLifecycle.shared.endExport(token) }
         _ = try await frame.deliverAndPublish(in: folder) { snapshot in
             let screen = NSScreen.screens.first { $0.shotDisplayID == frame.displayID }
-            preview(snapshot, screen: screen, started: frame.selectionCompletedAt, visible: action == .preview)
+            if action == .copy { QuickActions.shared.copyImage(snapshot: snapshot) }
+            await preview(snapshot, screen: screen, started: frame.selectionCompletedAt, visible: action == .preview)
             switch action {
             case .preview: break
-            case .copy: QuickActions.shared.copyImage(snapshot: snapshot)
+            case .copy: break
             case .annotate: edit(snapshot)
             case .pin: QuickActions.shared.pin(snapshot: snapshot)
             }
@@ -313,8 +316,10 @@ import Combine
         AppLifecycle.shared.present(AnnotationEditorModel(snapshot: snapshot), in: library)
     }
 
-    private func preview(_ snapshot: CaptureSnapshot, screen: NSScreen?, started: TimeInterval?, visible: Bool = true) {
-        CaptureOverlay.shared.show(snapshot: snapshot, on: screen, capturedAtUptime: started, visible: visible) { [weak self] in self?.edit($0) }
+    private func preview(_ snapshot: CaptureSnapshot, screen: NSScreen?, started: TimeInterval?, visible: Bool = true) async {
+        let file = await Task.detached(priority: .userInitiated) { try? CaptureOverlayDrag.prepareFile(for: snapshot) }.value
+        CaptureOverlay.shared.show(snapshot: snapshot, on: screen, capturedAtUptime: started, visible: visible,
+                                   dragFile: file) { [weak self] in self?.edit($0) }
     }
 
     private func refreshRecent() {
@@ -419,7 +424,11 @@ import Combine
                 row.isEnabled = capture.available && !self.busy
                 row.performAction = {
                     guard let model = self.library else { return }
-                    Task { await model.withSnapshot(capture) { self.preview($0,screen:NSScreen.main,started:nil) } }
+                    Task {
+                        await model.withSnapshot(capture) { snapshot in
+                            Task { await self.preview(snapshot, screen: NSScreen.main, started: nil) }
+                        }
+                    }
                 }
             }
         }

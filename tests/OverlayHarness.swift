@@ -31,6 +31,12 @@ import Foundation
         precondition(lifetime.update(seconds: 8, held: false, now: 47) == 0)
         precondition(lifetime.update(seconds: 0, held: false, now: 50) == nil)
         precondition(lifetime.update(seconds: 15, held: false, now: 51) == 15)
+        let display = CGRect(x: 0, y: 0, width: 320, height: 240)
+        let stack = OverlayLayout.stack(images: [CGSize(width: 16, height: 12), CGSize(width: 1, height: 40),
+                                                CGSize(width: 40, height: 1)],
+                                       visible: display, corner: .bottomLeft, size: .medium)
+        precondition(stack.count == 3 && stack.allSatisfy { display.insetBy(dx: -0.001, dy: -0.001).contains($0) })
+        precondition(stack[0].minY > stack[1].maxY && stack[1].minY > stack[2].maxY)
         let context = CGContext(data: nil, width: 16, height: 12, bitsPerComponent: 8, bytesPerRow: 0,
                                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         let image = context.makeImage()!
@@ -41,11 +47,17 @@ import Foundation
         let source = dir.appendingPathComponent("source.png")
         try data.write(to: source)
         let snapshot = CaptureSnapshot(filename: "sub/source.png", image: image, pngData: data, sourceURL: source)
-        let provider = CaptureOverlayDrag.writer(for: snapshot)
+        let prepared = try CaptureOverlayDrag.prepareFile(for: snapshot, root: dir.appendingPathComponent("Drops"))
+        let provider = CaptureOverlayDrag.writer(for: snapshot, file: prepared)
         let privateBoard = NSPasteboard.withUniqueName()
         defer { privateBoard.releaseGlobally() }
         precondition(provider.writableTypes(for: privateBoard).contains(.png))
+        precondition(provider.writableTypes(for: privateBoard).contains(.fileURL))
         try FileManager.default.moveItem(at: source, to: dir.appendingPathComponent("renamed.png"))
+        let fileProperty = provider.pasteboardPropertyList(forType: .fileURL) as? String
+        precondition(fileProperty.flatMap(URL.init(string:)) == prepared)
+        let fileBytes = try Data(contentsOf: prepared)
+        precondition(fileBytes == data && prepared != source)
         precondition((provider.pasteboardPropertyList(forType: .png) as? Data) == data)
         let delegate = provider.delegate!
         precondition(delegate.filePromiseProvider(provider, fileNameForType: provider.fileType) == "source.png")
@@ -58,6 +70,6 @@ import Foundation
         precondition(result != nil)
         delegate.filePromiseProvider(provider, writePromiseTo: source) { result = $0 }
         precondition(result != nil && !FileManager.default.fileExists(atPath: source.path))
-        print("PASS: \(frames) preview placement scenarios, pause/resume/never dismissal, direct PNG delivery after rename, Finder promise bytes, filename, exclusive destination and original protection")
+        print("PASS: \(frames) preview placement scenarios, stacked geometry, dismissal, stable file URL and PNG after rename, Finder promise bytes and original protection")
     }
 }
