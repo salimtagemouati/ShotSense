@@ -34,7 +34,7 @@ def build_bundle(directory):
     info = {
         'CFBundleIdentifier': BUNDLE_ID, 'CFBundleName': 'ShotSense',
         'CFBundleExecutable': binary.name, 'CFBundlePackageType': 'APPL',
-        'CFBundleShortVersionString': '0.4.0', 'CFBundleVersion': '8',
+        'CFBundleShortVersionString': '0.5.0', 'CFBundleVersion': '9',
         'LSMinimumSystemVersion': '27.0', 'NSHighResolutionCapable': True,
         'ShotSensePython': sys.executable,
         'ShotSensePreviewConfig': str(BUILD / 'capture-demo/config.json'),

@@ -1,4 +1,5 @@
 """Build a separate signed personal staging candidate. Run with the packaging venv's Python."""
+import argparse
 from pathlib import Path
 import importlib.metadata
 import plistlib
@@ -13,8 +14,14 @@ import build_app
 
 def main():
     root=build_app.ROOT
-    output=build_app.BUILD/'personal-staging'
-    output.mkdir(exist_ok=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=build_app.BUILD / "0.5-staging",
+                        help="Destination directory for a new signed staging app")
+    output = parser.parse_args().output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    destination = output / "ShotSense.app"
+    if destination.exists() or destination.is_symlink():
+        parser.error(f"A candidate already exists at {destination}. Choose a new output directory.")
     with tempfile.TemporaryDirectory(dir=output,prefix='.package-') as temp:
         work=Path(temp)
         app=build_app.build_bundle(work)
@@ -29,7 +36,8 @@ def main():
                         root/'scripts/bundled_backend.py'],cwd=work,check=True)
         shutil.move(dist/'ShotSenseOrganizer.app',helpers/'ShotSenseOrganizer.app')
         native=helpers/'screenshot-helper'
-        subprocess.run(['xcrun','swiftc','-O','-parse-as-library',root/'native/Helper.swift','-o',native],check=True)
+        subprocess.run(['xcrun','swiftc','-swift-version','5','-O','-parse-as-library',
+                        '-target','arm64-apple-macos27.0',root/'native/Helper.swift','-o',native],check=True)
         subprocess.run(['codesign','--force','--sign',build_app.SIGNING_IDENTITY,native],check=True)
         shutil.rmtree(contents/'Resources/backend')
         # Notices for the CPython/Homebrew runtime used by this build recipe.
@@ -51,9 +59,10 @@ def main():
         info.write_bytes(plistlib.dumps(values))
         subprocess.run(['codesign','--force','--sign',build_app.SIGNING_IDENTITY,app],check=True)
         subprocess.run(['codesign','--verify','--strict','--deep',app],check=True)
-        build_app.APP=output/'ShotSense.app'
-        build_app.publish(app)
-        print(build_app.APP)
+        # Reserve the path without replacing a previous release or changing LaunchServices.
+        destination.mkdir()
+        app.rename(destination)
+        print(destination)
 
 
 if __name__=='__main__':

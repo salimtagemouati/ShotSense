@@ -20,3 +20,12 @@
 *.app/
 Screenshots/
 capture-demo/
+*.png
+*.jpg
+*.jpeg
+*.heic
+*.tiff
+!/assets/ShotSense-icon.png
+config.json
+*.ips
+*.xcresult/
