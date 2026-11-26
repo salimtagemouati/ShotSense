@@ -46,6 +46,7 @@ import AppKit
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        CaptureWorkspace.shared.startCaptureServices(model: .shared)
         let center = NSWorkspace.shared.notificationCenter
         // Older retained bundles do not acquire the lease. Ask those copies to quit normally.
         instanceObserver = center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification,

@@ -39,6 +39,17 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual((self.state/'metadata.sqlite').read_bytes(),b'fixture history')
         self.assertTrue((self.base/'config.json').exists())
         self.assertEqual(self.capture.read_bytes(),b'fixture screenshot')
+    @unittest.skipUnless(sys.platform == 'darwin', 'Uses the macOS Swift interpreter')
+    def test_release_quit_passes_bundle_directory_as_argument(self):
+        module = script('daily_release')
+        bundle = (self.home / 'Staged Builds' / 'ShotSense.app').resolve()
+        bundle.mkdir(parents=True)
+        executable = str(bundle / 'Contents/MacOS/ShotSense')
+        # Simulate the process inventory, but exercise the real Swift command line.
+        # The temporary path cannot match any user's running app.
+        with patch.object(module.subprocess, 'check_output', side_effect=[executable, '', '']):
+            module.stop_app(bundle)
+
     def test_loaded_job_is_unloaded_before_removal(self):
         calls=self.uninstall([0,113])
         self.assertEqual(calls[0].args[0][1],'bootout')

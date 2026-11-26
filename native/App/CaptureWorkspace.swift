@@ -25,9 +25,13 @@ import Combine
     private var menuUpdates: [() -> Void] = []
 
     func start(model: LibraryModel, openPreferences: @escaping () -> Void, openLibrary: @escaping () -> Void) {
-        library = model
         self.openLibrary = openLibrary
         self.openPreferences = openPreferences
+        startCaptureServices(model: model)
+    }
+
+    func startCaptureServices(model: LibraryModel) {
+        library = model
         guard statusItem == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         NotificationCenter.default.addObserver(self, selector: #selector(stop), name: NSApplication.willTerminateNotification, object: nil)

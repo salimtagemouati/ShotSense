@@ -10,14 +10,17 @@ import Foundation
                         CGRect(x: 80, y: 80, width: 160, height: 110)] {
             for corner in OverlayCorner.allCases {
                 for size in OverlaySize.allCases {
-                    for image in [CGSize(width: 1, height: 4000), CGSize(width: 9000, height: 10),
-                                  CGSize(width: 2940, height: 1912), CGSize(width: 20, height: 20)] {
-                        let rect = OverlayLayout.frame(image: image, visible: display, corner: corner, size: size)
+                    for count in 1...3 {
+                        let stack = OverlayLayout.stack(count: count, visible: display, corner: corner, size: size)
+                        let rect = stack[0]
+                        precondition(stack.count == count && stack.allSatisfy {
+                            display.insetBy(dx: -0.001, dy: -0.001).contains($0) && abs($0.width / $0.height - 1.4) < 0.001
+                        })
                         precondition(display.contains(rect) && rect.width > 0 && rect.height > 0)
                         let right = corner == .topRight || corner == .bottomRight
                         let top = corner == .topRight || corner == .topLeft
                         precondition(abs(right ? display.maxX-rect.maxX : display.minX-rect.minX) <= 18)
-                        precondition(abs(top ? display.maxY-rect.maxY : display.minY-rect.minY) <= 18)
+                        precondition(abs(top ? display.maxY-rect.maxY : display.minY-stack.last!.minY) <= 18.001)
                         frames += 1
                     }
                 }
@@ -32,9 +35,7 @@ import Foundation
         precondition(lifetime.update(seconds: 0, held: false, now: 50) == nil)
         precondition(lifetime.update(seconds: 15, held: false, now: 51) == 15)
         let display = CGRect(x: 0, y: 0, width: 320, height: 240)
-        let stack = OverlayLayout.stack(images: [CGSize(width: 16, height: 12), CGSize(width: 1, height: 40),
-                                                CGSize(width: 40, height: 1)],
-                                       visible: display, corner: .bottomLeft, size: .medium)
+        let stack = OverlayLayout.stack(count: 3, visible: display, corner: .bottomLeft, size: .medium)
         precondition(stack.count == 3 && stack.allSatisfy { display.insetBy(dx: -0.001, dy: -0.001).contains($0) })
         precondition(stack[0].minY > stack[1].maxY && stack[1].minY > stack[2].maxY)
         let context = CGContext(data: nil, width: 16, height: 12, bitsPerComponent: 8, bytesPerRow: 0,

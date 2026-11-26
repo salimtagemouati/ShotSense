@@ -145,6 +145,7 @@ enum AppAppearance {
 }
 
 @MainActor final class LibraryModel: ObservableObject {
+    static let shared = LibraryModel()
     @Published var items: [Capture]=[]
     @Published var health: Health?
     @Published var selected: Int?

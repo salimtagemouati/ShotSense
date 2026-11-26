@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import QuartzCore
+import CoreImage
 import UniformTypeIdentifiers
 
 enum OverlayCorner: String, CaseIterable {
@@ -9,7 +10,7 @@ enum OverlayCorner: String, CaseIterable {
 enum OverlaySize: String, CaseIterable {
     case small = "Small", medium = "Medium", large = "Large"
     var width: CGFloat {
-        switch self { case .small: return 200; case .medium: return 240; case .large: return 300 }
+        switch self { case .small: return 200; case .medium: return 210; case .large: return 300 }
     }
 }
 
@@ -35,35 +36,23 @@ struct CaptureOverlayPreferences: View {
 }
 
 enum OverlayLayout {
-    static func frame(image: CGSize, visible: CGRect, corner: OverlayCorner, size: OverlaySize) -> CGRect {
-        let margin = min(18, max(0, min(visible.width, visible.height) / 12))
+    static let aspect: CGFloat = 7 / 5
+
+    /// Newest first, visually above older captures for all four corners.
+    static func stack(count: Int, visible: CGRect, corner: OverlayCorner, size: OverlaySize) -> [CGRect] {
+        guard count > 0, !visible.isEmpty else { return [] }
+        let margin = min(18, min(visible.width, visible.height) / 12)
         let available = visible.insetBy(dx: margin, dy: margin)
-        let ratio = image.width / max(1, image.height)
-        let width = min(available.width, size.width)
-        let height = min(available.height, max(120, min(size.width * 0.92, width / max(0.001, ratio))))
+        let gap = min(8, available.height / (2 * CGFloat(count)))
+        let totalGap = gap * CGFloat(count - 1)
+        let width = min(size.width, available.width, (available.height - totalGap) * aspect / CGFloat(count))
+        let height = width / aspect
         let right = corner == .topRight || corner == .bottomRight
         let top = corner == .topLeft || corner == .topRight
-        return CGRect(x: right ? available.maxX - width : available.minX,
-                      y: top ? available.maxY - height : available.minY, width: width, height: height)
-    }
-
-    /// The first frame is the most recent capture and sits visually above the others.
-    static func stack(images: [CGSize], visible: CGRect, corner: OverlayCorner, size: OverlaySize) -> [CGRect] {
-        let preferred = images.map { frame(image: $0, visible: visible, corner: corner, size: size) }
-        guard let first = preferred.first else { return [] }
-        let margin = min(18, max(0, min(visible.width, visible.height) / 12))
-        let gap = min(8, visible.height / 20)
-        let totalGap = gap * CGFloat(preferred.count - 1)
-        let budget = max(1, visible.height - 2 * margin - totalGap)
-        let totalHeight = preferred.reduce(CGFloat.zero) { $0 + $1.height }
-        let scale = min(1, budget / totalHeight)
-        let top = corner == .topLeft || corner == .topRight
-        var edge = top ? first.maxY : first.minY + totalHeight * scale + totalGap
-        return preferred.map { rect in
-            let height = rect.height * scale
-            edge -= height
-            defer { edge -= gap }
-            return CGRect(x: rect.minX, y: edge, width: rect.width, height: height)
+        let topEdge = top ? available.maxY : available.minY + height * CGFloat(count) + totalGap
+        return (0..<count).map { index in
+            CGRect(x: right ? available.maxX - width : available.minX,
+                   y: topEdge - height - CGFloat(index) * (height + gap), width: width, height: height)
         }
     }
 }
@@ -301,7 +290,7 @@ private final class PreviewPanel: NSPanel {
         let prefs = UserDefaults.standard
         let corner = prefs.string(forKey: "shotsense.overlay.corner").flatMap(OverlayCorner.init) ?? .bottomLeft
         let size = prefs.string(forKey: "shotsense.overlay.size").flatMap(OverlaySize.init) ?? .medium
-        let frames = OverlayLayout.stack(images: stack.cards.map { CGSize(width: $0.snapshot.image.width, height: $0.snapshot.image.height) },
+        let frames = OverlayLayout.stack(count: stack.cards.count,
                                          visible: screen.visibleFrame, corner: corner, size: size)
         guard let union = frames.reduce(nil, { (result: CGRect?, frame) in result?.union(frame) ?? frame }) else { return }
         panel.setFrame(union, display: true)
@@ -447,7 +436,8 @@ private final class LargeCapturePanel: NSPanel {
     private let dragFile: URL?
     private weak var owner: CaptureOverlay?
     private let picture = NSImageView()
-    private let scrim = NSVisualEffectView()
+    private let scrim = NSImageView()
+    private static let blurContext = CIContext(options: [.cacheIntermediates: false])
     private let tint = NSView()
     private let pinButton = PreviewActionButton()
     private let closeButton = PreviewActionButton()
@@ -471,20 +461,24 @@ private final class LargeCapturePanel: NSPanel {
         layer?.cornerCurve = .continuous
         layer?.cornerRadius = 14
         layer?.masksToBounds = true
-        layer?.borderWidth = 1
-        picture.image = NSImage(cgImage: snapshot.image, size: .zero)
-        picture.imageScaling = .scaleProportionallyUpOrDown
+        layer?.borderWidth = 0.5
+        let image = snapshot.image
+        let width = min(CGFloat(image.width), CGFloat(image.height) * OverlayLayout.aspect)
+        let height = width / OverlayLayout.aspect
+        let crop = CGRect(x: (CGFloat(image.width) - width) / 2, y: (CGFloat(image.height) - height) / 2,
+                          width: width, height: height).integral
+        picture.image = NSImage(cgImage: image.cropping(to: crop) ?? image, size: .zero)
+        picture.imageScaling = .scaleAxesIndependently
         picture.setAccessibilityLabel("Screenshot preview, \(snapshot.filename)")
         addSubview(picture)
-        scrim.material = .hudWindow
-        scrim.blendingMode = .withinWindow
-        scrim.state = .active
+        scrim.imageScaling = .scaleAxesIndependently
+        scrim.setAccessibilityElement(false)
         addSubview(scrim)
         tint.wantsLayer = true
-        tint.layer?.backgroundColor = NSColor(srgbRed: 0.062, green: 0.10, blue: 0.15, alpha: 0.52).cgColor
+        tint.layer?.backgroundColor = NSColor(white: 0.32, alpha: 0.50).cgColor
         addSubview(tint)
-        setUp(editButton, icon: "pencil.tip", label: "Annotate", action: #selector(edit))
-        setUp(pinButton, icon: "pin", label: "Pin to Screen", action: #selector(pin))
+        setUp(editButton, icon: "pencil", label: "Annotate", action: #selector(edit))
+        setUp(pinButton, icon: "pin.fill", label: "Pin to Screen", action: #selector(pin))
         setUp(enlargeButton, icon: "arrow.up.left.and.arrow.down.right", label: "Enlarge Preview (Space)", action: #selector(enlarge))
         setUp(closeButton, icon: "xmark", label: "Close Preview", action: #selector(closePreview))
         setUp(copyButton, label: "Copy", action: #selector(copyShot))
@@ -506,17 +500,17 @@ private final class LargeCapturePanel: NSPanel {
         button.isBordered = false
         if let icon {
             button.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+            button.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
             button.imagePosition = .imageOnly
         } else {
             button.title = label
             button.imagePosition = .noImage
         }
-        button.font = .systemFont(ofSize: 12, weight: .semibold)
+        button.font = .systemFont(ofSize: 12, weight: .medium)
         button.controlSize = .small
         button.toolTip = label
         button.setAccessibilityLabel(label)
         button.wantsLayer = true
-        button.layer?.cornerRadius = 6
         button.target = self
         button.action = action
         addSubview(button)
@@ -526,22 +520,35 @@ private final class LargeCapturePanel: NSPanel {
         layer?.backgroundColor = NSColor(srgbRed: 0.085, green: 0.11, blue: 0.15, alpha: 1).cgColor
         layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
         for control in controls {
-            control.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.14, blue: 0.20, alpha: 0.88).cgColor
-            control.layer?.borderWidth = 1
-            control.layer?.borderColor = NSColor.white.withAlphaComponent(0.34).cgColor
-            control.contentTintColor = .white
-            control.appearance = NSAppearance(named: .darkAqua)
+            control.layer?.backgroundColor = NSColor(white: 0.97, alpha: 0.9).cgColor
+            control.appearance = NSAppearance(named: .aqua)
+            control.contentTintColor = NSColor(white: 0.1, alpha: 1)
         }
-        copyButton.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.36, blue: 0.46, alpha: 1).cgColor
+    }
+
+    /// Blur only a miniature of the visible crop. The drag and export retain the original pixels.
+    private func prepareHoverImage() {
+        guard scrim.image == nil, let image = picture.image?.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let miniature = CGContext(data: nil, width: 56, height: 40, bitsPerComponent: 8, bytesPerRow: 0,
+                                        space: CGColorSpaceCreateDeviceRGB(),
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        miniature.interpolationQuality = .high
+        miniature.draw(image, in: CGRect(x: 0, y: 0, width: 56, height: 40))
+        guard let sample = miniature.makeImage() else { return }
+        let input = CIImage(cgImage: sample)
+        let softened = input.clampedToExtent().applyingGaussianBlur(sigma: 3.5)
+        if let result = Self.blurContext.createCGImage(softened, from: input.extent) {
+            scrim.image = NSImage(cgImage: result, size: .zero)
+        }
     }
 
     override func layout() {
         super.layout()
-        picture.frame = bounds.insetBy(dx: 1, dy: 1)
+        picture.frame = bounds
         scrim.frame = bounds
         tint.frame = bounds
-        let inset: CGFloat = 8
-        let cornerSize = min(23, max(0, (bounds.height - 2 * inset - 4) / 2))
+        let inset: CGFloat = 6
+        let cornerSize = min(22, max(0, (bounds.height - 2 * inset - 4) / 2))
         let right = bounds.width - inset - cornerSize
         let top = bounds.height - inset - cornerSize
         pinButton.frame = CGRect(x: inset, y: top, width: cornerSize, height: cornerSize)
@@ -549,12 +556,13 @@ private final class LargeCapturePanel: NSPanel {
         editButton.frame = CGRect(x: inset, y: inset, width: cornerSize, height: cornerSize)
         enlargeButton.frame = CGRect(x: right, y: inset, width: cornerSize, height: cornerSize)
 
-        let gap: CGFloat = 6
+        let gap: CGFloat = 8
         let actionHeight = min(26, max(0, (bounds.height - 2 * inset - gap) / 2))
-        let actionWidth = min(76, max(0, bounds.width - 2 * (inset + cornerSize + 4)))
+        let actionWidth = min(58, max(0, bounds.width - 2 * (inset + cornerSize + 4)))
         let centerX = bounds.midX - actionWidth / 2
         copyButton.frame = CGRect(x: centerX, y: bounds.midY + gap / 2, width: actionWidth, height: actionHeight)
         saveButton.frame = CGRect(x: centerX, y: bounds.midY - gap / 2 - actionHeight, width: actionWidth, height: actionHeight)
+        for control in controls { control.layer?.cornerRadius = control.bounds.height / 2 }
     }
 
     override func updateTrackingAreas() {
@@ -574,6 +582,7 @@ private final class LargeCapturePanel: NSPanel {
             (window?.firstResponder === self || controls.contains { window?.firstResponder === $0 })
         let accessible = NSWorkspace.shared.isVoiceOverEnabled || focused
         let reveal = ((hovered || accessible) && owner?.hasActiveGesture != true) || showsControlsDuringPress
+        if reveal { prepareHoverImage() }
         scrim.isHidden = !reveal
         tint.isHidden = !reveal
         controls.forEach { $0.isHidden = !reveal }

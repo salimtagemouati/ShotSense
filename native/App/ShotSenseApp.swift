@@ -27,13 +27,21 @@ import AppKit
 
 struct ShotSenseApp: App {
     @NSApplicationDelegateAdaptor(ShotSenseDelegate.self) private var appDelegate
-    @StateObject private var model=LibraryModel()
+    @StateObject private var model = LibraryModel.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     var body: some Scene {
         Window("ShotSense",id:"library") {
             LibraryView(model:model)
                 .frame(minWidth:820,minHeight:540)
                 .preferredColorScheme(AppAppearance.colorScheme(model.appearance))
         }.defaultSize(width:1180,height:760)
+        .onChange(of: scenePhase, initial: true) {
+            CaptureWorkspace.shared.start(model: model, openPreferences: { openSettings(); NSApp.activate() }) {
+                openWindow(id: "library"); NSApp.activate()
+            }
+        }
         .commands {
             CommandGroup(after:.newItem) {
                 Button("Open ShotSense Library") { CaptureWorkspace.shared.reopenLibrary() }.keyboardShortcut("o")
@@ -70,8 +78,6 @@ struct ShotSenseApp: App {
     }
 }
 struct LibraryView: View {
-    @Environment(\.openWindow) var openWindow
-    @Environment(\.openSettings) private var openSettings
     @ObservedObject var model:LibraryModel
     @FocusState private var searchFocused:Bool
     @ViewState private var confirmCancel=false
@@ -94,11 +100,6 @@ struct LibraryView: View {
             }
         }
         .navigationTitle("ShotSense")
-        .onAppear {
-            CaptureWorkspace.shared.start(model: model, openPreferences: { openSettings(); NSApp.activate() }) {
-                openWindow(id: "library"); NSApp.activate()
-            }
-        }
         .toolbar {
             ToolbarItem {
                 Button { CaptureWorkspace.shared.openCaptureMenu() } label: { Image(systemName:"camera") }

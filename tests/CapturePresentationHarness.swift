@@ -109,7 +109,7 @@ import ScreenCaptureKit
         guard CGPreflightScreenCaptureAccess() else { throw BridgeError(message:"Capture permission unavailable") }
         let model = LibraryModel()
         let workspace = CaptureWorkspace.shared
-        workspace.start(model:model,openLibrary:{})
+        workspace.startCaptureServices(model: model)
         defer {workspace.stop();board.orderOut(nil)}
         board.setFrame(screen.frame.insetBy(dx:140,dy:100),display:true)
         board.level = .normal

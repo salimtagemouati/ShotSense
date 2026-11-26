@@ -8,17 +8,20 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from screenshot_manager.lifecycle import Service
+
 HOME = Path.home()
 APP = HOME / "Applications/ShotSense.app"
 ORGANIZER = HOME / "Library/Application Support/ScreenshotManager"
 MODULE = ORGANIZER / "app/screenshot_manager"
 AGENT = HOME / "Library/LaunchAgents/local.screenshot-manager.plist"
-SERVICE = f"gui/{os.getuid()}/local.screenshot-manager"
 IDENTITY = 'identifier "local.shotsense.library.staging" and anchor apple generic and certificate leaf[subject.OU] = "497VKRWC9S"'
 PROVENANCE = "capture_provenance.py"
 ENGINE = "engine.py"
@@ -86,37 +89,27 @@ def atomic_write(path, data):
             os.unlink(temporary)
 
 
-def service_loaded():
-    return subprocess.run(["/bin/launchctl", "print", SERVICE], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, timeout=10).returncode == 0
-
-
-def change_organizer(engine, provenance):
+def change_organizer(engine, provenance, service):
     path = MODULE / PROVENANCE
     if (MODULE / ENGINE).read_bytes() == engine and (not path.exists() if provenance is None else
                                                      path.exists() and path.read_bytes() == provenance):
         return
-    loaded = service_loaded()
-    if loaded:
-        call("/bin/launchctl", "bootout", SERVICE)
-    try:
+    with service.stopped_for_operation():
         if provenance is not None:
             atomic_write(path, provenance)
         atomic_write(MODULE / ENGINE, engine)
         if provenance is None and path.exists():
             retained = Path(tempfile.mkdtemp(prefix=".shotsense-provenance-", dir=MODULE.parent))
             path.rename(retained / PROVENANCE)
-    finally:
-        if loaded:
-            call("/bin/launchctl", "bootstrap", f"gui/{os.getuid()}", AGENT)
 
 
-def stop_app():
+def stop_app(bundle):
+    bundle = bundle.resolve()
     def running():
         output = subprocess.check_output(["/bin/ps", "-axo", "comm="], text=True, timeout=5)
-        return str(APP / "Contents/MacOS/ShotSense") in (line.strip() for line in output.splitlines())
+        return str(bundle / "Contents/MacOS/ShotSense") in (line.strip() for line in output.splitlines())
     if running():
-        call("/usr/bin/xcrun", "swift", "-e", QUIT, "--", str(APP))
+        call("/usr/bin/xcrun", "swift", "-", str(bundle), input=QUIT, text=True)
     deadline = time.monotonic() + 12
     while running() and time.monotonic() < deadline:
         time.sleep(0.15)
@@ -135,24 +128,33 @@ def swap_bundles(left, right):
 def deploy(bundle, engine, provenance):
     verify(bundle)
     verify(APP)
+    service = Service(ORGANIZER / "config.json", {"launchagent_plist": str(AGENT)})
+    state = service.status()
+    if not state["managed"]:
+        raise RuntimeError("The LaunchAgent does not belong to the installed organizer.")
     prior_engine = (MODULE / ENGINE).read_bytes()
     prior_module = (MODULE / PROVENANCE).read_bytes() if (MODULE / PROVENANCE).exists() else None
     preserved = Path(tempfile.mkdtemp(prefix=".shotsense-preserved-", dir=APP.parent))
     candidate = preserved / "ShotSense.app"
     call("/usr/bin/ditto", bundle, candidate)
     verify(candidate)
-    stop_app()
+    stop_app(bundle)
+    stop_app(APP)
     swapped = False
     try:
         swap_bundles(APP, candidate)
         swapped = True
-        change_organizer(engine, provenance)
+        change_organizer(engine, provenance, service)
         call("/usr/bin/open", "-a", APP)
     except BaseException:
         if swapped:
             swap_bundles(APP, candidate)
-            change_organizer(prior_engine, prior_module)
-            call("/usr/bin/open", "-a", APP)
+            try:
+                change_organizer(prior_engine, prior_module, service)
+                if state["loaded"] and not service.status()["loaded"]:
+                    service.start()
+            finally:
+                call("/usr/bin/open", "-a", APP)
         raise
     # Keep the displaced signed app, even after a successful rollback.
     print(f"Preserved the prior app at {candidate}")

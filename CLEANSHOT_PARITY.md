@@ -1,20 +1,283 @@
-# CleanShot X workflow parity
+# ShotSense and CleanShot X feature parity
 
-ShotSense 0.5.0, staging build 9. The comparison uses the supplied CleanShot X settings and the audited local workflows. [CleanShot screenshots](https://cleanshot.com/screenshots) · [Open-source reference audit](reports/OPEN_SOURCE_REFERENCE_AUDIT.md) · [0.5 verification](reports/STILL_CAPTURE_ANNOTATE_RESULTS.md)
+Audit date: 26 November 2026. Scope: the 12 official feature categories, all 14 Settings screenshots, the screenshot and recording guides, and the local-facing URL API. The target is functional parity for local workflows, with ShotSense's own visual design and native SwiftUI/AppKit architecture. This pass updated the audit only. [Features and Settings](https://cleanshot.com/features#settings) · [Screenshots](https://cleanshot.com/screenshots) · [Screen recording](https://cleanshot.com/screen-recording) · [URL API](https://cleanshot.com/docs-api)
 
-| Workflow | ShotSense 0.5 |
-|---|---|
-| Area, display, window and self-timer | ScreenCaptureKit stills at native resolution, with area and window selection, a 3/5/10-second timer and cancellation. macOS capture consent is required for a real capture. |
-| Capture Area & Copy | A capture command and optional global shortcut. PNG reaches the clipboard before the one normal library publication. |
-| Capture Previous Area | A capture command and optional global shortcut. The last successful area is remembered for the session. Display identity, frame, scale and rotation are checked before reuse. An incompatible selection offers reselection. |
-| Multiple physical displays and fullscreen Spaces | Coordinate and display-change tests cover mixed-scale inputs and incompatible layouts. Physical mixed-display, unplug and fullscreen Space behavior still need acceptance. |
-| Quick Access | Floating thumbnail with Copy, Save, Annotate, Pin and drag-out, configurable placement and dismissal, and one restorable preview. Stacked previews remain outside this release. |
-| Annotation | Non-destructive crop, seven mark tools including numbered steps, canvas and list selection, move, resize, property editing and deletion. Crop, marks and background share undo/redo. Edited documents stay in memory while open. |
-| Image export | Copy, Save and Drag render the same frozen revision as an opaque-redaction-safe, flattened PNG. The original is protected against replacement. The drag starts with an icon and provides the PNG through native pasteboard and file-promise APIs. |
-| Screenshot history | Searchable local library, OCR, naming and five recent captures in the capture menu. Older screenshots can be previewed from their verified current file. |
-| Pinning | Resizable floating windows with opacity, Copy and Save. Pinning the same indexed capture reuses its window within the session. |
-| Shortcuts | Five optional capture bindings in Settings. Existing bindings are retained. New bindings default to Off. |
-| Text recognition | Indexed text can be copied with or without line breaks. On-demand recognition from an unsaved capture remains outside this milestone. |
-| Scrolling capture, recording and video editing | Outside ShotSense 0.5. |
+## Installed release update · 0.6.2 build 17
 
-Artwork and implementation are original to ShotSense. BetterShot and Snapzy informed the interaction design. [BetterShot editor reference](https://github.com/KartikLabhshetwar/better-shot/blob/0e005e9ce4bcf0c35f6672367e659039bbb85f90/Sources/BetterShot/AnnoEditorInteraction.swift) · [Snapzy drag reference](https://github.com/andynvt/snapzy/blob/dec0e794503c3595ee2fe3462aafe5effa70f966/Snapzy/Features/Annotate/Components/AnnotateDragHandleView.swift)
+Build 17 is installed on the test Mac. The matrix below remains the build 14 baseline. The following rows supersede its release, Quick Access and startup observations.
+
+| Area | Build 17 evidence |
+| --- | --- |
+| Quick Access appearance | The default card measures 210 × 150 points with a centered crop. The newest card sits at the top of a stack of up to three. Hover shows a blurred miniature of the capture, two light action pills and four corner controls. Expand opens the original image. The audit visually inspected the rendered hover stack and tested hit targets, first press, gesture hold, focus and dismissal. The signed release includes synthetic idle and hover previews as separate downloadable assets. |
+| Drag into a conversation | The normal sender exposes one readable local PNG through the same AppKit file writer as Finder. A native pasteboard test verified identical file bytes through a source rename. On the preceding build, the same sender delivered one byte-identical attachment to an offline WebKit receiver. The promise and image fallback is exercised when the prepared file is unavailable. Five first-try drops per external destination remain open. A recipient controls its own upload progress. |
+| Startup and installation | Build 16 ran with zero Library windows and no capture menu. Build 17 initializes capture services at app launch. Its signed staged app registered all five keys, kept its menu with the Library closed and reopened the Library from that menu. After installation and a manual relaunch, the Mac had one ShotSense capture process and its menu indicated an active five-key preset. The installer now quits the specified bundle by path and waits for the previous organizer process to exit before restarting the LaunchAgent. Login, wake and physical keypress acceptance remain open. |
+| Library and organizer | The installed reader returned 50 live captures for 50 on-disk PNGs. The organizer was running with the provenance patch and zero journal conflicts. SQLite integrity checks passed on the live database and backup. A disposable watcher test verified three publications through rename, Finder tags, searchable OCR, capture IDs and original bytes. |
+| Reproduced OCR issue | One 2 × 2 PNG remained pending after 76 OCR failures. The installed organizer helper returned an error when asked to read it directly. The signed helper also failed on a separate synthetic 2 × 2 PNG. Retry delays reach a ceiling but attempts continue. A follow-up should finish such images with an empty text result, preserve the PNG and avoid repeated OCR work. The live record was retained. |
+| Other open issues | Private Quick Access drag files lack automatic expiry. Searchable OCR after an external image edit, recovery during external tag changes, and sustained power and memory use still need the tests in the engineering findings below. |
+| Release checks | 164 Python tests and 11 native harnesses passed. Package inspection verified signatures on 59 Mach-O binaries and checked dependency paths. The installation backup retains build 11, the organizer files and a SQLite snapshot. Rollback restores the previous executable and organizer code while preserving the current journal. |
+
+On the test Mac, the one-command rollback is `python3 ~/Developer/ShotSense/scripts/daily_release.py rollback ~/Developer/ShotSense/build/0.6.2-build17/installation-backup`.
+
+## Build 14 baseline and evidence
+
+| Surface | Observed state |
+| --- | --- |
+| Installed | `~/Applications/ShotSense.app`, **0.6.1 build 11**. One capture app process was present at inspection, PID 35958 with launchd as parent. The installed LaunchAgent separately ran the existing organizer and app-history helper. |
+| Candidate | `build/0.6.2-m3/ShotSense.app`, **0.6.2 build 14**, source baseline `aa1e011`. Both bundles use `local.shotsense.library.staging` and passed strict deep Apple Development signature verification. Build 14 was inspected and its bundled reader was run read-only against the live library. Its GUI was not launched during this pass. |
+| Library | **43 regular PNGs** in the configured folder. Both bundled readers returned **138 index records** without live filtering. Build 14 returned **43** with live filtering. Build 11's reader rejected that filter. The separate live organizer still predates capture-time provenance ingestion. This measures the current library snapshot, with post-install UI refresh still to verify. |
+| Regression checks rerun | **163 organizer tests passed**, including the original 162. Seven native checks passed for capture, global shortcuts, Quick Access, annotation, snapshots and pins, single-instance locking, and export/editor lifecycle. |
+| Previous controlled runtime evidence | Build 14 AppKit fixtures exercised Quick Access first press, a three-card stack, Settings scrolling, area move/resize/cancel and Space-to-window. A live ScreenCaptureKit sample read actual pixels from a controlled target. A fixture watcher organized three native captures with attribution, tags, search, and original bytes intact. The earlier media fixtures recorded a synthetic window to MP4 and a region to GIF, and stitched a manually scrolled synthetic viewport. |
+| Daily-use acceptance still open | Five shortcuts via physical keys from another app, login and wake, organizer replacement and rollback on this Mac, five successful real drops per destination, and the real display/audio/browser cases called out below. A fixture or signed product check cannot establish recipient behavior or power use. |
+
+The fresh checks used `PYTHONPATH=. python3 -m unittest discover -s tests` and the `tests/native_*.py` harnesses for capture, shortcuts, overlay, annotation, snapshot, instances and lifecycle. The native product render, signed candidate UI and live media evidence comes from the earlier reports. Evidence and rollback commands are in the existing release reports. The five registered Mac shortcut values, the screenshot folder, tags, DB, and journal were left in place. The seven visually similar Golden Gate captures previously flagged as possible fixtures are distinct by hash and remain in the library. [Installed audit](reports/SHOTSENSE_AUDIT_2026-11-25.md) · [Stable base and fixture list](reports/shotsense-0.6.2-m1.md) · [Quick Access](reports/shotsense-0.6.2-m2.md) · [Selection, package and rollback](reports/shotsense-0.6.2-m3.md)
+
+### Status and priorities
+
+The status column describes build 14 at the granularity of each row. Installed differences appear explicitly. **V — Implemented and verified** means a defined behavior was observed via repeatable fixture or read-only runtime result. **U — Implemented but not fully verified** means the complete path is present and meaningful runtime acceptance remains. **P — Partial** means a usable subset ships. **M — Missing** means the workflow or preference is absent. **X — Intentionally excluded** means outside the local product. A V for rendering, a provider contract, or a backend query applies only to that named claim.
+
+**P0** gates 0.6.2 acceptance. **P1** is the smallest follow-up for daily use. **P2** follows core capture, editing, or recording reliability. **P3** is deeper parity or optional automation. Gap IDs connect the feature and Settings tables to scoped implementations below. Each gap includes a dependency, a risk and an observable acceptance check.
+
+## 1. Annotate
+
+| Capability | Status and ShotSense evidence | Gap |
+| --- | --- | --- |
+| Open local image, edit a capture, undo/redo, copy pixels and save flattened PNG | **V** for controlled editor, crop, original-file protection and export. ShotSense keeps in-session marks editable and opens images separately from capture. | — |
+| Drag a flattened image out of Annotate and share through system destinations | **P**. The editor has drag export with delayed PNG/promise delivery. Cross-app delivery is open and there is no system share picker. | D1, E1 |
+| Quick rotation/flipping, size change, free crop, ratio-locked crop, and edge snapping | **P**. Native crop checks pass at 1× and 2×. Rotation, flips, resize, ratio presets and snapping are absent. | E2 |
+| Arrows including styles and curves; lines; filled and outlined geometry | **P**. One straight-arrow style, outlined rectangle and ellipse are covered by native render checks. The full four-style reference set, including curves, as well as independent lines and fill, remain gaps. | E3 |
+| Counter, highlighter, spotlight, smoothing and freehand drawing | **P**. Counter and geometric highlight render. Word/line-aware highlighting, spotlight and pen stroke smoothing are absent. | E3 |
+| Secure redaction, random pixelation, and smooth blur | **P**. Solid opaque redaction and flattened exported pixels are fixture-verified. Pixelation and blur are absent. | E4 |
+| Text styles, foreground sampling, color selection, appearance | **P**. Plain text supports size and a fixed named palette. The reference shows seven text styles and saved favorite colors. The app has system/light/dark themes. Text styles, sampled and custom colors, color accessibility controls and editor-specific defaults are gaps. | E3, E5 |
+| Drag a second image into the editor, resize and position layers, reopen editable projects | **M**. Active draft and undo history are held in memory. Only flattened exports persist. | E6 |
+
+Evidence: [Annotation render and export fixtures](reports/STILL_CAPTURE_ANNOTATE_RESULTS.md) · [Annotation model](native/App/AnnotationDocument.swift) · [Editor](native/App/AnnotationEditor.swift) · [Export](native/App/AnnotationExport.swift) · [CleanShot feature reference](https://cleanshot.com/features#annotate)
+
+## 2. Background tool
+
+| Capability | Status and ShotSense evidence | Gap |
+| --- | --- | --- |
+| Background behind image, adjustable padding and shadow | **V** for the built-in transparent/solid choices, centered single image and symmetric padding on flattened output. | — |
+| Preset gallery, gradients/custom image or color, editable and reusable presets | **P**. Three colored built-ins and a transparent choice, versus a 20-background reference gallery. Custom backgrounds and persistent presets are absent. | B1 |
+| Canvas aspect ratio, alignment and automatic balancing | **M**. Output is crop size plus symmetric padding and has no alignment controls. | B1 |
+| Default background on future captures and temporary bypass | **M**. Background is an explicit editor operation. | B2 |
+
+[Annotation renderer evidence](reports/STILL_CAPTURE_ANNOTATE_RESULTS.md) · [CleanShot feature reference](https://cleanshot.com/features)
+
+## 3. Quick Access Overlay
+
+| Capability | Status and ShotSense evidence | Gap |
+| --- | --- | --- |
+| Still-image preview stack, newest first, corner, size, display and timeout | **V** for candidate stack/placement and lifetime fixtures. Candidate has four corners, three sizes, pointer-display choice, and four intervals or Never. Build 11 uses the earlier strip. | — |
+| First press, hover, swipe, dismissal and time held through drag | **V** for the staged in-app first press and logical lifetime checks. Fade respects Reduce Motion. Gesture and accessibility behavior on the daily desktop remains an acceptance check. | D1, Q1 |
+| External drag to chat, browser, or Finder | **P** for the product. The candidate's Quick Access sender is implemented and payload-verified. The current user's installed path fails to attach, real app targets are outstanding, and Library and editor use different providers. | D1 |
+| Copy, save, pin, annotate, close and open a larger preview | **V** for underlying PNG, copy, pin/editor launch and overlay paths on controlled fixtures. Save opens a dialog and protects the source. | Q2 |
+| Quick Look, image/file information, quick rotate, Reveal in Finder, Open With, local Mail handoff and temporary Hide/Show | **P**. ShotSense has its own larger preview, last-preview restore and automatic suspension during capture. The candidate lacks the complete card context menu, manual temporary hide and file details view. | Q1 |
+| Video or GIF thumbnail with playable preview and local actions | **M**. The recorder opens a Save dialog. Recording results do not enter the still overlay stack. | Q3 |
+| Restore a dismissed capture | **P**. Current-session restore and recent indexed stills exist. General retained history and restore of recording or unsaved previews are absent. | H1 |
+
+### Why dragging can produce no attachment
+
+- **Installed Quick Access:** the 0.6.1 sender advertised PNG data and a file promise without a concrete file URL. Mouse handling also made the panel key. The older fixture covered promised payloads. The user's reported symptom establishes an open problem on the daily workflow. It does not establish which type each receiver requested or whether focus was causal. [Baseline vs staged behavior](reports/shotsense-0.6.2-m2.md)
+- **Staged Quick Access:** a nonactivating panel accepts the first press and keeps the card alive during the gesture. It prepares a private immutable PNG before showing the preview and advertises file URL, PNG bytes, and Finder promise on the drag item. The signed build 14 executable includes the file preparation function. Build 11’s executable has no corresponding symbol. The rerun verified bytes across organizer rename and safe Finder promise output. If file staging fails, the current sender can fall back to bytes and the promise. The audit found no receiver acceptance evidence. [Overlay implementation](native/App/CaptureOverlay.swift)
+- **Library and editor:** Library drag offers PNG bytes through `NSItemProvider`. Annotation uses its own deferred export path. A successful Quick Access fix would leave these independent paths to validate. [Library drag provider](native/App/QuickActions.swift) · [Annotation export](native/App/AnnotationExport.swift)
+
+Run the same harmless fixture from Finder and then directly from the build 14 thumbnail into each destination after approved install. Record the source surface, app and version, destination, visible attachment, and whether the attachment opens to the intended PNG. Exercise an organizer rename mid-gesture, a clipboard-only capture and denial of temporary storage. Include sender-side types and drag completion in the diagnostic, with attachment preview as the receiver-side result. No message needs to be sent. The acceptance bar remains **5/5 first-press drops each** in ChatGPT, Claude in Brave, WhatsApp, Notion, and Finder/Desktop. Save a copy and use the file picker as the current workaround for the installed version. [CleanShot external drag reference](https://cleanshot.com/screenshots)
+
+## 4. Screenshots
+
+| Capability | Status and ShotSense evidence | Gap |
+| --- | --- | --- |
+| Area, current display, picked window, and direct clipboard | **V** for capture, geometry, cancellation, clipboard-before-publication and one immutable PNG via controlled checks. Physical keys, separate Spaces, real mixed Retina displays, and protected/permission edge cases remain daily acceptance. | C1 |
+| Dimmed selector, crosshair, live magnifier and pixel W × H, resize/reposition, Space window highlight and Escape | **V** for candidate controls in the AppKit fixture, including an actual 17 × 17 pixel sample. Adjustable crosshair/magnifier behavior and full mixed-display validation are open. | C1, C3 |
+| Previous area and delayed capture | **P**. Session-only previous area is tied to display identity, scale and rotation. The timer offers fixed delays and waits before target selection. Preselected target countdown, broader delay choice, and target-aware cancellation and cursor consistency across timing modes are gaps. | C2 |
+| Freeze pixels during area selection | **M**. Display remains live. The magnifier and dimmed surround are not a frozen source. | C3 |
+| Window transparency, wallpaper/custom/solid background, padding and shadow control | **P**. The independent window capture omits shadows. Background choice, temporary transparent override, padding, retained shadow and menu-bar-only capture are absent. | C4 |
+| Full-screen desktop clutter hiding, custom wallpaper and Spaces refresh | **M**. No desktop-visibility workflow or wallpaper preference. | C4 |
+| Long vertical and horizontal capture, preview and auto/manual scroll | **P**. Vertical manual and permission-gated auto paths plus stitched preview ship. A synthetic manual case passed. Real auto, fixed/sticky bands, true terminal frames, dynamic content and horizontal capture remain gaps. | C5 |
+| Format, profile, Retina scaling, border and background default | **P**. PNG at native still-capture resolution is the established library contract. Configurable derived exports and automatic stylization are absent. | B2, C6 |
+
+[Native still pipeline](native/App/NativeCapture.swift) · [Selector](native/App/NativeCapturePicker.swift) · [Stitcher](native/App/ScrollingCapture.swift) · [Official screenshot guide](https://cleanshot.com/screenshots)
+
+## 5. Screen recording
+
+| Capability | Status and ShotSense evidence | Gap |
+| --- | --- | --- |
+| Display, region and chosen-window MP4 plus region GIF | **U**. MP4 uses ScreenCaptureKit H.264. A synthetic window MP4 and region GIF were exercised previously. Display and region MP4, rotated and mixed-scale display cases and common player compatibility remain open. | R1 |
+| Select fixed/custom dimensions, remember region, max resolution, Retina scale, FPS and video quality | **P**. Shared region selection supplies bounds. MP4 uses a fixed 30 fps target and up to 3840 × 2160. GIF is limited to 960 px width, 12 fps, 12 seconds. Numeric/ratio presets, persistent recording region, output knobs and optimized GIF settings are absent. | A1, R2 |
+| Mic, system audio, mono and separate/mixed tracks | **P**. UI and recording path configure mic/system audio and exclude the app's own audio. Track control, mono, mixed-input verification, sync and failure recovery are open. | R3 |
+| Controls, countdown, Stop/Cancel, pause/resume/restart, elapsed time in menu bar, dim, Do Not Disturb and desktop clutter | **P**. Start/stop/cancel and an elapsed HUD ship. Menu-bar time and other listed workflow controls are absent or incomplete. | R1, R4, C4 |
+| Cursor visibility and customizable click styling | **P**. Pointer/click switches wire to capture settings. Actual click appearance and color/size/style/motion controls are open. | R5 |
+| Keystrokes, camera bubble/full-screen camera, placement/size/shape | **M**. No overlays or camera pipeline. | R5 |
+| Post-recording copy, save, reopen editor or Quick Access | **P**. Local Save dialog ships. Media actions, local clip history and post-capture preferences are missing. | Q3, T2, V1 |
+
+[Recording implementation](native/App/RecordingCapture.swift) · [Prior recording evidence](reports/SHOTSENSE_AUDIT_2026-11-25.md) · [Official recording guide](https://cleanshot.com/screen-recording)
+
+## 6. Video editor and Studio
+
+| Capability | Status and ShotSense evidence | Gap |
+| --- | --- | --- |
+| Post-record trim and local export | **M**. Recorder writes a finished asset. No editor/timeline. | V1 |
+| Studio capture and editable smart zoom, pointer treatment/smoothing and recording event timeline | **M**. No separate camera, cursor or input timeline. | V2 |
+| Video background, padding/shadow, aspect presets, motion blur, hardware-aware export | **M**. H.264 recording output exists independently of an effects editor. | V2 |
+
+[CleanShot feature reference](https://cleanshot.com/features) · [Official recording guide](https://cleanshot.com/screen-recording)
+
+## 7. Cloud
+
+**X.** CleanShot-hosted uploads, link copying/expiry, sharing profiles, passwords, self-destruct, hosted media quality/4K, transcriptions, custom branding/domain, hosted storage, accounts and subscriptions, management, team workspaces, SSO/SCIM, and proprietary external integrations are outside the local product. Dragging a local attachment and sharing through a user-selected system destination are local handoffs covered separately. [CleanShot feature reference](https://cleanshot.com/features)
+
+## 8. Floating Screenshots
+
+| Capability | Status and ShotSense evidence | Gap |
+| --- | --- | --- |
+| Always-above pin from capture or local image, move, resize and opacity | **U**. Native floating panel and controls are present. Six-pin and 256 MiB admission policy plus pin key regressions are covered in fixtures. Real Spaces/display/voice-control round trips remain open. | F1 |
+| Arrow-key movement, lock/click-through, optional corners, shadow and border | **M**. Pin panel lacks these preferences and an escape path from click-through mode. | F1 |
+
+[Pin and snapshot implementation](native/App/QuickActions.swift) · [CleanShot feature reference](https://cleanshot.com/features)
+
+## 9. Text recognition (OCR)
+
+| Capability | Status and ShotSense evidence | Gap |
+| --- | --- | --- |
+| Indexed on-device OCR, searchable library, copy stored text with line break choice | **V** for indexed recognition through the watcher fixture, and library/index queries and text safety checks. On-device language config is read-only in Settings. Old results and content changes have freshness limits below. | T1, J2 |
+| Instant OCR from screen selection or a local image, then copy with line-break choice | **M**. The organizer's Vision helper is oriented around ingest. Copy Recognized Text reads the existing indexed result. | T1 |
+| Interactive language selection/automatic identification and link detection | **P**. Config accepts explicit OCR languages and Settings lists them. No ad-hoc language picker/auto mode, supported-language matrix against the reference’s 30+ languages, or recognized-link interaction. | T1 |
+| QR recognition from a region or image | **M**. No barcode request or decoded payload UI. | T1 |
+
+[Native recognition helper](native/Helper.swift) · [Settings](native/App/SettingsView.swift) · [CleanShot feature reference](https://cleanshot.com/features)
+
+## 10. All-In-One
+
+| Capability | Status and ShotSense evidence | Gap |
+| --- | --- | --- |
+| Single selected target followed by Area, Window, Scroll, Record, GIF or OCR | **P**. ⇧⌘5 opens the menu and mode-specific entry points. The still picker switches to window mode. There is no shared selection with post-selection mode choice. | A1 |
+| Numeric dimensions, aspect ratio and remembered selection across modes | **P**. Live dimensions and previous still area exist. Numeric/ratio locking and safe persistence across mode changes are absent. | A1 |
+
+[Capture routing](native/App/CaptureWorkspace.swift) · [CleanShot feature reference](https://cleanshot.com/features)
+
+## 11. Capture history
+
+| Capability | Status and ShotSense evidence | Gap |
+| --- | --- | --- |
+| Browse, search, filter and reopen local still images | **V** for candidate list and search contract. Build 14's read-only live count matched the current disk snapshot. Controlled cases covered live filtering and watcher publication. Indexed history can retain missing/changed files for undo and reconciliation. | J1, J2 |
+| Restore overlays, video/GIF history and type filters, selected history removal, retention | **P**. Still recents and session restore exist. Multi-media history, local recovered previews across relaunch, per-type views, hidden-history removal and configurable retention are gaps. The reference keeps up to one month. | H1 |
+| Intelligent naming, app identity, Finder tags and rename journal | **V** for staged capture-ID and app metadata through the fixture watcher and identical bytes through rename. Installed legacy organizer attribution, upgrade and rollback acceptance are open. These are ShotSense-specific behavior to preserve. | C1, J1 |
+
+[Library read model](screenshot_manager/library.py) · [Organizer](screenshot_manager/engine.py) · [Stable-base results](reports/shotsense-0.6.2-m1.md) · [CleanShot feature reference](https://cleanshot.com/features)
+
+## 12. Settings
+
+All 14 gallery images were reviewed, including the filename template dialog as a distinct screenshot. Controls below are mapped to behavior or a staged implementation gap. Rows numbered by the gallery distinguish multiple views of the same pane. [Official Settings gallery](https://cleanshot.com/features#settings)
+
+| Image | Preference coverage | Gap |
+| --- | --- | --- |
+| 01 · General | **U** login is configured with a LaunchAgent; actual login remains open and there is no toggle. **P** menu-bar icon is always present. **M** hide desktop icons, shutter sounds/sound choice, and a shared export location separate from the indexed folder. | C1, C4, S1, Q2 |
+| 02 · After Capture | **P** one screenshot action (Preview, Copy, Annotate or Pin) and normal library publication, along with separate clipboard-only commands. **M** independent still/recording actions for overlay, Copy, Save, Annotate/Pin where applicable and video editor. **X** hosted upload/link. | T2, Q2, Q3, V1 |
+| 03 · Shortcuts | **V** searchable scrolling list, default Mac preset checks and fixture-tested configurable actions, including previous-area and area copy overrides. **P** independent keyboard assignments for the five preserved Mac bindings are intentionally fixed for this release. **M** entry points for unshipped actions, independent History/Restore/Desktop shortcuts and force-save override. **X** cloud keyboard actions. | C1, S2, A1, C4, H1, T2 |
+| 04 · Quick Access | **V** placement, pointer display, three sizes, timeout including Never and close-after-success setting implemented with scoped checks. **M** timeout action selector, Option keep-on-drop, default export save vs chooser. **X** dismiss after cloud upload. | D1, Q1, Q2 |
+| 05 · Wallpaper | **M** use desktop/custom wallpaper in capture, hide icons with wallpaper, refresh wallpaper on Spaces change. | C4 |
+| 06 · Still output/capture | **V** PNG/native resolution and delay settings. **P** fullscreen pointer without full timed-mode parity. **M** selectable output format, sRGB conversion option, 1× reduction, one-pixel border, saved background/override and freeze. | C2, C3, C6, B2 |
+| 07 · Window and Crosshair | **P** independent window source omits shadow and interactive selector has fixed crosshair/lens behavior. **M** padding/shadow toggles, wallpaper or alpha modes and Shift override, restore defaults for group, independent crosshair/magnifier settings. **X** external PixelSnap integration. | C3, C4 |
+| 08 · Recording controls | **P** on-screen HUD, pointer and click switches and fixed frame-rate setup. **M** HUD visibility, remembered selection, menu-bar timer, dim and countdown options, Focus/DND, configurable click effects and keystroke preferences. | R1, R2, R4, R5 |
+| 09 · Recording output/audio | **P** bounded MP4 and GIF profiles, per-session system audio and microphone with unverified quality. **M** frame rate, max resolution, 1× scaling, mono/track controls, and GIF size/optimization/quality controls. | R2, R3 |
+| 10 · Annotate | **P** backgrounds, image shadow, theme and named fixed colors exist. **M** invert arrow and per-gesture override, smooth pen, remember background tools, mark shadows, auto-expand, always-on-top editor, editor Dock presence preference and show color names choice. | E3, E5, E6 |
+| 11 · Cloud | **X** all account/plan, upload quality/prompt/options, link clipboard behavior and hosted recents controls. | — |
+| 12 · Advanced | **P** read-only organizer filename template and OCR languages, line breaks for indexed text and a still library. **M** capture-time name prompt, interactive naming editor and Retina suffix, clipboard format choice, retention, OCR language detection and text links. | N1, H1, T1, T2 |
+| 13 · Advanced continued | **P** session previous area and floating pin. **M** All-In-One remembered selection, pinned corners/shadow/border controls and local automation enable preference. | A1, F1, API |
+| 14 · Template dialog | **P** validated organizer config template and intelligent naming. **M** user-facing preview/editor, filename date/time component options, month/weekday names, window title, AM/PM, random or sequential suffix tokens, UTC and default reset. Existing filename sanitization should stay mandatory. | N1 |
+
+### URL automation supplement
+
+**M · API.** Both signed bundles lack URL scheme registration. The organizer CLI and native menu cover internal workflows. They are not a user-facing URL capture API. The endpoint inventory below records the requested behavior and the prerequisite feature work. CleanShot's scheme and its hosted actions are **X**. [Official URL API inventory](https://cleanshot.com/docs-api)
+
+| Documented endpoint family | Current reusable action and bounded parity dependency |
+| --- | --- |
+| All-in-one, area, previous area, fullscreen, window, timer | Still actions exist in-app. Shared selection, timer parity, checked rectangles/display IDs, cursor and explicit after-action parameters need C1, C2, A1 and T2. |
+| Scrolling and record | Mode-specific menu entries exist. Programmatic preselection, auto-scroll/start and explicit local initiation await C5, R1 and API validation. |
+| Pin, open annotate and annotate from clipboard | Local image chooser supports pin/annotate. A user-mediated image/clipboard import and path validation need E1 and F1. |
+| Capture Text | File or region and line-break override depend on T1. |
+| Show, hide or toggle desktop icons | No in-app action. Depends on C4 and restoration tests. |
+| Add Quick Access item from file | Still snapshot overlay exists in-app. External local image and MP4/GIF entry depend on Q3 and authorized file input. |
+| Open History, restore most recently closed, open Settings/tab | In-app still library, session restore and settings exist. Media restore and stable tab IDs need H1 and S2. |
+
+## Gap implementation, dependencies and acceptance
+
+The acceptance targets below are proposed measurements for later work. Each target is separate from the evidence already collected.
+
+| ID · priority | Proposed change and dependency | Main risk and measurable acceptance |
+| --- | --- | --- |
+| C1 · P0 | After explicit installation approval, use the checked backup/install path. Exercise the signed app and deployed organizer together. Retain the five existing registrations and the shared instance lease. | Permission and foreground regressions or stale launch configuration. Observe one capture app after login, wake and manual duplicate relaunch. From another app on each available display, run all five physical shortcuts. Each saved case yields one PNG with the right app, capture ID, tags and searchable result. Each clipboard case yields zero library PNGs. Run rollback against a disposable deployment and verify original app/runtime restore while DB and captures survive. |
+| D1 · P0 (overlay), P2 (other senders) | Accept build 14's staged real file/promise/PNG contract first. If a destination still fails, compare its real-file Finder control and unify providers only after isolating the mismatch. Use immutable temporary leases, gesture holds and visible failure when no file can be produced. | Competing pasteboard types, stale URLs, recipient activation, and private temp storage. Achieve the five 5/5 receiver runs above. Capture cards hold through the drop; a rename changes neither bytes nor payload availability. Add the same receiver test for Library and editor when changed. |
+| T1 · P1 | Reuse native selection and an independently cancellable Vision text/barcode request. Add menu action, optional new shortcut, local-image import and ship a clipboard/result path with line breaks, supported language choices and explicit link actions. | Cold Vision cost, wrong text, sensitive output and arbitrary QR URLs. On a fixed suite of English, French and multilingual 1×/2× fixtures, match exact expected text with both line-break modes. Decode all QR fixtures with exact payloads, including non-URLs, and confirm no link opens implicitly. Cancellation/no result keeps clipboard unchanged. Default transient recognition writes no library PNG, OCR row or journal entry. |
+| T2 · P1 stills, P2 media | Persist independent Preview, Copy, Save and at most one foreground editor or pin action. Migrate from current choice additively. Use the existing PNG snapshot/publisher and the export destination in Q2. Add file/image/both clipboard rules with staged URL lifetime. Gate recording/editor actions on Q3 and V1. | Double save, changed defaults, invisible errors and a clipboard-only save leak. Test all legal combinations plus refusal of competing foreground actions. Verify one publication for Save, zero for clipboard-only, correct pasteboard types, stable behavior after relaunch and when reloading old preferences, and clear partial-failure feedback. |
+| Q1 · P2 | Extend the existing nonactivating card controller with a native context menu, metadata/Quick Look, scoped rotate export, Reveal, Open With, temporary stack hide/restore, and an Option override for close after drop. Use stable snapshot URLs. | Menu steal, data becoming stale and gesture/timer conflicts. With three stacked captures, invoke each action by keyboard and pointer, hide/restore the same cards, complete a drop with and without Option, observe idle-time expiry and confirm VoiceOver focus remains usable. |
+| Q2 · P1 | Add a local default export location and folder chooser to the shared export service. Separate organized library publication from explicit exports. Connect the Save card action, Option chooser, timed Save-and-close and compatible Still/Recording actions. | Destination permissions, overwrites and duplicate files. On a custom folder, verify default Save and secondary chooser each export once, denied access leaves source and card intact, existing files remain untouched and timed Save closes only after success. |
+| Q3 · P2 | Add a media-result type for immutable MP4/GIF URLs, local thumbnail generation and playback, then connect overlay, media drag, save/copy and video actions. Coordinate with H1 and V1. | Large retained files, decoder timing and byte ownership. Complete five mixed still/MP4/GIF arrivals, open/play each latest item, and verify cancel/save/drag paths preserve playable originals and honor the configured budget. |
+| E1 · P2 | Add system Share and local paste/image import to the existing export controller. Reuse the safe payload contract from D1 and require a user-selected share target. | Accidental implicit share or placeholder URL. Validate copy, external drag and user-mediated share with the identical flattened PNG. Import an oriented image from clipboard and confirm no source file mutation. |
+| E2 · P2 | Model rotation, flips, resize, aspect crop and snapping in editor coordinates above the immutable raster. Add target dimensions and undo. | Orientation, clipping and resampling errors. On 1×/2× odd dimensions, compare exact right-angle/flip/locked-crop pixels and output dimensions. Confirm export and undo preserve mark alignment and original bytes. |
+| E3 · P2 | Extend typed marks and renderer for arrow ends/curves, lines/fill, stroke smoothing, spotlight, word-aware highlights, text styles, palette and eyedropper. Use the capture sampler and accessibility labels. | Gesture conflicts, path growth, OCR geometry mismatches and color profile errors. Verify every tool with overlapping marks, move/resize/undo at both scales, sampled reference colors, baseline-aware highlight and labeled swatches. |
+| E4 · P2 | Keep irreversible solid redaction for secrets. Add opt-in pixelation and visual blur as distinct tools. Require a flattened sharing export with source content excluded. | Recoverable pixels or original data leaking through alternate output. Use secret-bearing fixtures and inspect output pixels, metadata and paste/drag representations. Under strong redaction no original protected pixels or source reference may appear in exported PNG. |
+| E5 · P3 | Persist annotate-specific arrow direction plus Option override, smoothing, panel state, mark shadows, window level/Dock policy and accessible color names. Build after E3 and the instance/lifecycle tests. | Global activation/Dock side effects and editor settings bleed. Change each setting independently, exercise it on a fixture, reopen the editor and app, and verify persistence, reset and keyboard operation. |
+| E6 · P2 | Create a versioned local project document with source assets, editable marks, layered images, canvas expansion and atomic save/reopen. Build on E2/E3 and separate project state from flattened shares. | Data loss, huge canvases and inclusion of unredacted source. Save, relaunch and reopen a project with two independently positioned/rotated images, text, crop and redaction. Match the deterministic flattened export and preserve the last valid draft after an interrupted write. |
+| B1 · P2 | Extend editor canvas geometry and store original reusable presets for solid/gradient/image backgrounds, padding, anchors, aspect and optical centering. Depends on E2's transform ordering. | Cropping/clipping and retaining oversized wallpaper. Test 1:1, 4:3, 16:9, 9:16 and custom ratios with exact anchor positions, stable alpha, bounded assets and preset persistence. |
+| B2 · P2 | Apply an optional preset with per-capture bypass to a derived still export. Resolve source, display scale and clipboard/save action ordering through C6 and T2. | Stale coordinate math or loss of searchable original. Capture with preset on/off and during override, verify output pixels and preserve native OCR/provenance/journal behavior. |
+| C2 · P2 | Capture a chosen area/display/window after a cancellable countdown with user-selectable interval and per-mode cursor profile. Bind the chosen source to live display/window identity. | Window/display disappears or focus changes during delay. Test chosen targets and three delays, cancellation during countdown and display/window removal. Each completion yields exactly one output, cancellation yields zero. |
+| C3 · P2 | Capture a bounded frozen frame before showing selection, with independent crosshair/lens prefs and actual pixel geometry. Use the same frame for lens and committed crop during freeze. | High memory, sampling the overlay and mismatched mixed-scale geometry. Freeze a moving synthetic clock, wait, then verify lens and exported pixels match the original frozen frame at 1×/2×. Toggle both visual aids and cancel/reconfigure with no file. |
+| C4 · P2 | Compose cutout, shadow, padding and desktop/custom/solid background in the native window path. Add temporary alpha override, documented desktop visibility controls and wallpaper refresh when supported. Keep screen/window source changes local and recover display state on exit. | Capturing unrelated content, effects surviving quit, and OS API limits for isolated menu-bar capture or wallpaper. Check output alpha, shadow extent and padding across pixel scales. Test capture, cancel, permission failure, Space switch and forced quit for desktop-state restoration. |
+| C5 · P2 | Generalize stitch geometry to an axis, add fixed bands, overlap confidence and terminal frame handling, and improve permission/target checks. Use bounded pure stitch tests and a synthetic web/native viewport before real scroll tests. | Repeated/skipped rows or columns, target movement and memory growth. Compare expected tiles for vertical and horizontal captures, fixed headers and lazy loading, plus user stop at cap. On real apps run manual and auto independently and verify the first/last content and skipped/duplicated regions. |
+| C6 · P2 | Keep native PNG as organizer input. Add an explicit export transform/config for file formats, sRGB, 1× sizing, one-pixel border and background defaults. | Color and alpha changes or organizer suffix ambiguity. Validate width, height, ICC profile, alpha and border pixels with and without export transforms, and prove the library receives one intact native PNG. |
+| R1 · P0 basic acceptance, P2 lifecycle additions | Validate existing ScreenCaptureKit paths with known inputs and probe exported media. Model recorder start, finish, cancel, stream interruption and error cleanup before adding pause/restart in R4. | False success, hung stop or temporary movie leak. Play every supported target in QuickTime and Finder Quick Look; check duration, size and first/last frame. Exercise display removal, permission denial, Stop, Cancel and write failure. Ensure outputs open or fail visibly, with retained sources and recoverable partials handled deliberately. |
+| R2 · P2 | Add recording profiles, FPS/size/Retina caps, selection reuse and GIF optimization/quality. Use A1 geometry and R1 export probe. | Wrong actual cadence, excess memory and encoder limits. Compare measured dimensions/frame rate for at least three profiles and GIF playback including endpoint frames, quality choices and a short file-size comparison. |
+| R3 · P2 | Define single/separate-track and mono choices, route microphone/system PCM with one timestamp policy, and report muted, denied or changing inputs. Use AVFoundation composition/output when separate tracks require it. | Drift, silent tracks and private audio capture. Over a 10-minute local test, validate two identifiable sources, expected channels/tracks and A/V drift under 100 ms, then exercise denied mic, disconnected device, mono and mixed-only playback. |
+| R4 · P2 | Build recorder lifecycle controls with optional countdown, dimming, HUD/menu clock, pause/resume and restart. Explore supported Focus integration with explicit opt-in and a recovery path. | Lost state, interrupted files or a changed user Focus mode. Verify pause interval omission with A/V sync, restart safely after a short segment, clean cancellation, and restoration of prior Focus/desktop/overlay state on every supported exit. |
+| R5 · P3 | Add configurable cursor/click overlays and an opt-in sanitized key-event display, then add the camera with native permission, layout and explicit visibility settings. Reuse the recording event model from V2. | Password/secure-input disclosure, unintended camera visibility and permission denial. Test command-only versus permitted plain keys, secure fields, pointer placement/style, camera sizes/shapes/full-screen, and denial or removal of one input while preserving video. |
+| V1 · P2 | Add a local non-destructive trim editor with player scrub, bounded timeline thumbnails and export through AVFoundation. Feed it from Q3. | A/V boundary drift, orientation and clobbering. Trim a clip with visible frame markers plus known audio, export a separate playable copy, and verify bounds within one video frame and original digest unchanged. |
+| V2 · P3 | Record editable events and separate media layers for Studio, then add smart zoom, cursor smoothing/style, aspect, background, shadow and motion blur. Profile encoder capability before hardware-dependent options. | Timestamp drift, long-session pressure and expensive compositing. Verify editable zoom and pointer tracks after relaunch, stable 16:9/9:16 bounds and audio sync, and a 10-minute 4K export workload with measured fallback and peak memory. |
+| F1 · P2 | Add keyboard nudge, configurable corner/shadow/border and click-through pin lock with a menu-based unlock and monitor-aware bounds. | Trapped panel or inaccessible unlock. With multiple pins across two displays, underlying clicks reach the target while locked and a keyboard-only unlock works in every case. Verify movement, opacity, resize, appearance choices, reopen plus caps. |
+| A1 · P2 | Extract a shared region state for choosing a mode after selection. Add numeric width/height, ratio presets and a bounded display-aware persisted last selection. | Shortcuts or region coordinates change under the user. From a single selection, transition into every supported mode, exercise 1:1, 16:9 and custom pixel sizes at 1×/2×, then verify safe invalidation on display removal or rotation. |
+| H1 · P2 | Keep organizer/journal history authoritative. Add local media metadata, reopen across relaunch, typed filter, hide/remove from history and opt-in retention for app-owned ephemeral data. Keep user files and SQLite history separate from cleanup. | Purging an original or a file leased to drag/export. Test time boundaries, running leases, missing files and undo. Removing from history changes only visibility by default; staged cleanup only affects eligible ephemeral files and leaves all library PNGs and journal rows intact. |
+| N1 · P2 | Add preview and additive template tokens over existing validated intelligent naming, explicit per-capture override, UTC, Retina suffix, window/app and date/sequence/random tokens. Continue sanitizing all filename inputs. | Secrets in titles/names, collisions and partial rename. Test each token with mixed locale, timezone, unsafe characters and concurrent identical captures. Show a matching preview, preserve OCR/Finder tags, guarantee distinct names and verify undo with old templates. |
+| S1 · P2 | Expose managed login status/toggle plus recovery if menu icon is hidden, and sound enable/selection around capture completion. Use the existing app lease and login job. | Lost access or double launch/sound. Toggle and relaunch twice, verify one process and recoverable settings via app launch. Play exactly one selected sound on a successful capture and zero for cancellation or disabled mode. |
+| S2 · P2 | Add discoverable assignments for local action overrides, history, desktop and restore when those actions ship. Preserve the five Mac registration values. Use the existing conflict-aware registry. | Partial registration and hidden conflicts. Prove each added shortcut remains after relaunch, rejects a conflict without disturbing the prior assignment and dispatches against the foreground app. |
+| API · P3 | Add an opt-in ShotSense-specific local command interface after actions have settled. Route through existing application actions and validate local file input, dimensions, display identity and user intent. | Browser-originated or hidden capture plus private file exposure. Test each supported local command, disabled/invalid/oversized/untrusted requests and occupied capture state. Invalid or unapproved commands must produce zero captures, exports or private path disclosures. |
+
+## Engineering quality and unresolved findings
+
+| Finding | Current evidence and remaining risk | Proposed closeout |
+| --- | --- | --- |
+| J1 · P0 upgrade and P2 wider journal safety | Existing rename flow records an intent before exclusive rename, atomically applies DB state, then separately applies Finder tags. Recovery retries applicable intents and pending tag writes. The recipient byte checks and watcher fixture cover normal publication. Real deployment recovery and external edit/tag races around journal recovery remain open. A moved or changed target can intentionally block undo. | Use a disposable installed-library copy with preexisting rows/tags. Inject interruption before rename, after rename, after DB commit and after tag mutation. Restart repeatedly, validate original digest and expected path, preserve unrelated tags, and exercise occupied target, external rename, external delete, restore and undo. Every case ends in exactly one applied operation or a legible recoverable conflict. Confirm 0.6.2 rollback preserves new captures and history. |
+| J2 · P2 OCR and library freshness | The live reader hides missing and changed records and can show unindexed live PNGs. The indexed copy path checks file/path identity and signature. Changed content can still lack refreshed searchable OCR and the old index retains historical text. The earlier review explicitly deferred reindex after in-place edit or atomic replacement. Existing redaction patterns cannot identify every secret. | Add explicit reindex without rename after designing journal reconciliation and stale-text handling. Test editor replacement, same-size in-place change, manual rename, move out and back, delete, restore and undo. Stale OCR cannot be copied or served as fresh search text. Verify refreshed OCR and tags against new pixels and prove the journal remains intact. |
+| Startup, process lifecycle and cold Vision · P0 login/wake, P1 OCR latency | The lock and prior duplicate launch check passed. One app process was observed this pass. A historical packaged run measured one 25.76 s first Vision invocation followed by 0.13–0.23 s on identical pixels in three fresh processes. This is an older baseline. Actual build 14 cold start, wake, process reaping and first OCR latency remain open. | Measure cold boot/login, warm relaunch and wake separately. Report p50/p95 across 20 cold and 20 warm launches/recognitions on the same capture. Record physical footprint, time to menu-ready, first OCR and helper count. Retain T1 cancellation and show visible recognition progress for slow invocations. |
+| Memory and disk pressure · P2 | Existing nominal limits include a 48 MiB thumbnail cache, three Quick Access cards with a 192 MiB aggregate admission target, and six pins up to 256 MiB. Independent buffers, full-size PNG decode and scroll/record/export contention can compound these budgets. Quick Access stages private cache copies without a ShotSense lease-pruning path in the audited sender. Older footprint samples missed short peaks and excluded WindowServer and OS Vision. | With a repeatable 4K/40 MP mix and two displays, run 50 captures with repeated open, pin, edit, canceled drag and export. Record peak and post-idle physical footprint, WindowServer separately, cache/temp bytes and completed receiver opens. Verify a bounded steady-state footprint and safe expiry of app-owned cache after receiver use. |
+| Battery and idle work · P2 | Prior short Time Profiler idle sample had one on-CPU sample over five seconds. The UI's health polling, separate organizer watcher and conditional 80 ms magnifier sampling and scroll probes still require measurement; five seconds supplies no battery baseline. | Measure three 30-minute unplugged idle runs and fixed-length capture, search, scrolling and recording workloads. Capture wakeups, process CPU, Energy Impact and battery delta by app, watcher and children. Compare build 11/14 at matching display and power settings. |
+| Performance · P2 | Older packaged library refresh measured about 93 ms versus 56 ms for the earlier app. Older 0.5 fixture moved full-raster editor export work off the main thread, while PNG availability still scaled with pixels. Neither is current end-to-end evidence. Build 14 live filtering and immutable drag staging add work that matters for large collections and multi-megapixel captures. | Establish p50/p95 for key-to-selector, selector-to-card, press-to-drag, library refresh/search at 50/500/5,000 entries, and MP4 stop-to-save. Capture main-thread and child CPU and record throttling or thermal state. Compare with build 11 using identical fixtures and verify input remains responsive during export. |
+
+[Prior audit review](reports/AUDIT_REVIEW.md) · [Performance baseline](reports/PERFORMANCE_READINESS.md) · [Still capture and editor measurements](reports/STILL_CAPTURE_ANNOTATE_RESULTS.md) · [Organizer journal implementation](screenshot_manager/engine.py)
+
+## Visual and interaction findings
+
+| Surface | Reference versus current product | Verification still needed |
+| --- | --- | --- |
+| Quick Access | CleanShot references show low-corner stacking, action buttons over a blurred hover state, compact corner actions and card context menus. Build 11 uses an earlier preview strip. Build 14 has a corner stack, its own accent and edge, and Copy/Save on a bottom row. The gaps affecting use are discoverability of a direct drag, the full card context actions and a visible failed-drop recovery. | Same desktop and fixture for idle, hover, press/drag, successful and failed drop, expiry, and keyboard focus. Evaluate hit targets/contrast at 1× and 2×, in light/dark and with Reduce Motion. AppKit fixture renders and supplied CleanShot stills support static comparison. |
+| Area selection | Build 14 has a blue outline, magnifier, badge, handles and live window highlight in review. CleanShot's published crosshair and lens examples establish the expected precision affordances. The earlier side-by-side pairs a CleanShot recording selector with ShotSense's still selector. | A like-for-like live still-area comparison, Space/window capture, mixed-scale display and the frozen-frame workflow after C3. Animation timings and every CleanShot hover state remain unmeasured. |
+| Settings | The official gallery shows stable category navigation and scrollable grouped preferences, including a multi-action still/recording table. Build 14 has a one-line heading, five ShotSense categories and a scrolling shortcut form. Its After Capture picker and missing preferences are behavior differences recorded above. | Use equivalent long panels and dynamic text at the default window size. Reach every row by keyboard and VoiceOver, and verify new settings persist and change actual output. |
+
+[Existing side-by-side images](reports/shotsense-0.6.2-comparison.md) · [Live-observation limits](reports/cleanshot-reference.md) · [Official feature and Settings images](https://cleanshot.com/features#settings)
+
+## Engineering references
+
+| Pinned repository | Pattern to apply using original implementation | License recorded in the prior audit |
+| --- | --- | --- |
+| BetterShot `0e005e9` | Explicit capture intent and editable document/action separation for T2 and E6. | Mixed. GPLv3-attributed scrolling and AGPL-3.0-only Cap adaptations constrain reuse. |
+| ScrollSnap `74a613b` | Bounded session, backpressure and trusted-overlap/terminal-frame cases for C5. | MIT. Check exact files, dependencies and notice if code reuse is proposed. |
+| Snapzy `dec0e79` | Deferred immutable drag export, OCR/QR flow and coalesced scroll commits. Isolate stale work during cancel/restart. | BSD-3-Clause. Check exact files, dependencies and notice if code reuse is proposed. |
+| CineScreen `ff4764b` | One source/output clock for synchronized recording, trim and editable zoom. | MIT. Use public macOS APIs for ShotSense's implementation. |
+| macshot `4d48901` | Behavioral coverage for restart, fixed bands, capacity, and interrupted/slow local OCR. | GPLv3. Refer to behaviors for independently written code and fixtures. |
+
+The audit used the already-pinned references as engineering examples and introduced no third-party source, assets or dependencies. [Pinned source paths, upstream checks and file-level license review](reports/OPEN_SOURCE_REFERENCE_AUDIT.md)
+
+## Next implementation milestone
+
+**Accept 0.6.2 first.** Obtain installation approval, use the signed build and backup path in the release report, and validate the installed runtime. Prioritize the direct Quick Access drag sequence, the five physical keys, one process after login/wake/relaunch, and library/provenance integrity. Receiver-side failure on build 14 keeps D1 open and takes precedence over new features. [Installation and rollback](reports/shotsense-0.6.2-m3.md)
+
+**Then ship Instant Capture Text, QR recognition and customizable still After Capture actions.** Add a Capture Text menu item backed by the existing region selector, with local-image support, on-device recognition, one explicit copy result, and QR content preview. Use the current line-break preference. Add independent Preview, Copy and Save choices with an optional Annotate or Pin destination, keeping current shortcuts and defaults compatible. Limit this first increment to stills and reuse the existing export flow. A shared default export folder, media After Capture, language/link refinements and advanced clipboard formats can follow independently. Finish the milestone when region and file fixtures return expected text and QR payloads, cancellation leaves clipboard and library untouched, and every shipped action combination has deterministic file count and preserved provenance across relaunch.
