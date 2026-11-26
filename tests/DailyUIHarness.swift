@@ -84,7 +84,31 @@ import SwiftUI
         }
         hit.mouseUp(with: pointer(.leftMouseUp))
         guard !overlay.hasActiveGesture else { throw BridgeError(message: "The press lifetime did not release.") }
-        print("PASS: three native cards, first-press hit test, held dismissal, and no key-window takeover")
+        newest.mouseEntered(with: entered)
+        let actions = newest.subviews.compactMap { $0 as? NSButton }
+        guard let copy = actions.first(where: { $0.title == "Copy" }),
+              let save = actions.first(where: { $0.title == "Save" }),
+              !copy.isHidden && !save.isHidden, copy.frame.midX == newest.bounds.midX,
+              save.frame.midX == copy.frame.midX, copy.frame.minY > save.frame.maxY else {
+            throw BridgeError(message: "The hover actions were not centered and stacked.")
+        }
+        let actionPoint = copy.convert(CGPoint(x: copy.bounds.midX, y: copy.bounds.midY), to: nil)
+        guard content.hitTest(actionPoint) === copy else {
+            throw BridgeError(message: "The first press did not reach the Copy button.")
+        }
+        func pointerAtAction(_ state: NSEvent.EventType, point: CGPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: state, location: point, modifierFlags: [], timestamp: now,
+                               windowNumber: window.windowNumber, context: nil, eventNumber: 3, clickCount: 1, pressure: 1)!
+        }
+        copy.mouseDown(with: pointerAtAction(.leftMouseDown, point: actionPoint))
+        guard overlay.hasActiveGesture, !window.isKeyWindow else {
+            throw BridgeError(message: "A hover control swallowed the initial press or stole focus.")
+        }
+        copy.mouseUp(with: pointerAtAction(.leftMouseUp, point: point))
+        guard !overlay.hasActiveGesture, content.subviews.count == 3 else {
+            throw BridgeError(message: "Moving off the hover control did not cancel its action.")
+        }
+        print("PASS: three native cards, centered hover actions, first press including on a control, held dismissal, and no key-window takeover")
     }
 
     @MainActor static func recordSettings(in output: URL) async throws {

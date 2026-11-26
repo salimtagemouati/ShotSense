@@ -44,23 +44,29 @@ import Foundation
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let source = dir.appendingPathComponent("source.png")
+        let source = dir.appendingPathComponent("source #1.png")
         try data.write(to: source)
-        let snapshot = CaptureSnapshot(filename: "sub/source.png", image: image, pngData: data, sourceURL: source)
+        let snapshot = CaptureSnapshot(filename: "sub/source #1.png", image: image, pngData: data, sourceURL: source)
         let prepared = try CaptureOverlayDrag.prepareFile(for: snapshot, root: dir.appendingPathComponent("Drops"))
-        let provider = CaptureOverlayDrag.writer(for: snapshot, file: prepared)
-        let privateBoard = NSPasteboard.withUniqueName()
-        defer { privateBoard.releaseGlobally() }
-        precondition(provider.writableTypes(for: privateBoard).contains(.png))
-        precondition(provider.writableTypes(for: privateBoard).contains(.fileURL))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
         try FileManager.default.moveItem(at: source, to: dir.appendingPathComponent("renamed.png"))
-        let fileProperty = provider.pasteboardPropertyList(forType: .fileURL) as? String
-        precondition(fileProperty.flatMap(URL.init(string:)) == prepared)
+        let writer = CaptureOverlayDrag.writer(for: snapshot, file: prepared)
+        precondition(writer is NSURL, "A ready PNG must use the same native file writer as a Finder drag.")
+        precondition(board.writeObjects([writer]))
+        let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        precondition(urls == [prepared] && prepared != source)
         let fileBytes = try Data(contentsOf: prepared)
-        precondition(fileBytes == data && prepared != source)
+        precondition(fileBytes == data)
+        precondition(board.pasteboardItems?.count == 1)
+
+        try FileManager.default.removeItem(at: prepared)
+        let provider = CaptureOverlayDrag.writer(for: snapshot, file: prepared) as! NSFilePromiseProvider
+        precondition(provider.writableTypes(for: board).contains(.png))
+        precondition(!provider.writableTypes(for: board).contains(.fileURL))
         precondition((provider.pasteboardPropertyList(forType: .png) as? Data) == data)
         let delegate = provider.delegate!
-        precondition(delegate.filePromiseProvider(provider, fileNameForType: provider.fileType) == "source.png")
+        precondition(delegate.filePromiseProvider(provider, fileNameForType: provider.fileType) == "source #1.png")
         let destination = dir.appendingPathComponent("drop.png")
         var result: Error?
         delegate.filePromiseProvider(provider, writePromiseTo: destination) { result = $0 }
@@ -70,6 +76,6 @@ import Foundation
         precondition(result != nil)
         delegate.filePromiseProvider(provider, writePromiseTo: source) { result = $0 }
         precondition(result != nil && !FileManager.default.fileExists(atPath: source.path))
-        print("PASS: \(frames) preview placement scenarios, stacked geometry, dismissal, stable file URL and PNG after rename, Finder promise bytes and original protection")
+        print("PASS: \(frames) preview placement scenarios, stacked geometry, dismissal, one native file after rename, PNG and file promise fallback and original protection")
     }
 }

@@ -113,39 +113,39 @@ enum CaptureOverlayDrag {
         ((snapshot.filename as NSString).lastPathComponent as NSString).deletingPathExtension + ".png"
     }
 
-    @MainActor static func writer(for snapshot: CaptureSnapshot, file: URL? = nil) -> NSFilePromiseProvider {
-        let source = FrozenPNGPromise(snapshot, file: file)
+    @MainActor static func writer(for snapshot: CaptureSnapshot, file: URL?) -> NSPasteboardWriting {
+        // A prepared screenshot can be dragged as one ordinary local file, just like in Finder.
+        if let file, FileManager.default.isReadableFile(atPath: file.path) { return file as NSURL }
+        let source = FrozenPNGPromise(snapshot)
         let provider = PNGPromiseProvider(fileType: UTType.png.identifier, delegate: source)
         provider.userInfo = source // AppKit's delegate reference is weak.
         return provider
     }
+
     private final class PNGPromiseProvider: NSFilePromiseProvider {
         override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
-            let representations = super.writableTypes(for: pasteboard) + [.png]
-            return (userInfo as? FrozenPNGPromise)?.file == nil ? representations : [.fileURL] + representations
+            super.writableTypes(for: pasteboard) + [.png]
         }
+
         override func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
-            if type == .fileURL, let url = (userInfo as? FrozenPNGPromise)?.file {
-                return (url as NSURL).pasteboardPropertyList(forType: type)
-            }
             if type == .png { return (userInfo as? FrozenPNGPromise)?.data }
             return super.pasteboardPropertyList(forType: type)
         }
     }
+
     private final class FrozenPNGPromise: NSObject, NSFilePromiseProviderDelegate {
         let data: Data
         let filename: String
         let original: URL?
-        let file: URL?
         static let queue: OperationQueue = {
             let queue = OperationQueue()
             queue.maxConcurrentOperationCount = 2
             return queue
         }()
-        init(_ snapshot: CaptureSnapshot, file: URL?) {
-            data = snapshot.pngData; original = snapshot.sourceURL
+        init(_ snapshot: CaptureSnapshot) {
+            data = snapshot.pngData
+            original = snapshot.sourceURL
             filename = CaptureOverlayDrag.filename(for: snapshot)
-            self.file = file
         }
         func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue { Self.queue }
         func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String { filename }
@@ -448,16 +448,18 @@ private final class LargeCapturePanel: NSPanel {
     private weak var owner: CaptureOverlay?
     private let picture = NSImageView()
     private let scrim = NSVisualEffectView()
-    private let pinButton = NSButton()
-    private let closeButton = NSButton()
-    private let editButton = NSButton()
-    private let copyButton = NSButton()
-    private let saveButton = NSButton()
-    private let enlargeButton = NSButton()
+    private let tint = NSView()
+    private let pinButton = PreviewActionButton()
+    private let closeButton = PreviewActionButton()
+    private let editButton = PreviewActionButton()
+    private let copyButton = PreviewActionButton()
+    private let saveButton = PreviewActionButton()
+    private let enlargeButton = PreviewActionButton()
     private var controls: [NSButton] { [editButton, pinButton, enlargeButton, closeButton, copyButton, saveButton] }
     private var tracking: NSTrackingArea?
     private(set) var hovered = false
     private var down: NSPoint?
+    private var showsControlsDuringPress = false
     private var swipeDistance: CGFloat = 0
 
     init(snapshot: CaptureSnapshot, dragFile: URL?, owner: CaptureOverlay) {
@@ -467,7 +469,7 @@ private final class LargeCapturePanel: NSPanel {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerCurve = .continuous
-        layer?.cornerRadius = 12
+        layer?.cornerRadius = 14
         layer?.masksToBounds = true
         layer?.borderWidth = 1
         picture.image = NSImage(cgImage: snapshot.image, size: .zero)
@@ -478,12 +480,15 @@ private final class LargeCapturePanel: NSPanel {
         scrim.blendingMode = .withinWindow
         scrim.state = .active
         addSubview(scrim)
+        tint.wantsLayer = true
+        tint.layer?.backgroundColor = NSColor(srgbRed: 0.062, green: 0.10, blue: 0.15, alpha: 0.52).cgColor
+        addSubview(tint)
         setUp(editButton, icon: "pencil.tip", label: "Annotate", action: #selector(edit))
         setUp(pinButton, icon: "pin", label: "Pin to Screen", action: #selector(pin))
         setUp(enlargeButton, icon: "arrow.up.left.and.arrow.down.right", label: "Enlarge Preview (Space)", action: #selector(enlarge))
         setUp(closeButton, icon: "xmark", label: "Close Preview", action: #selector(closePreview))
-        setUp(copyButton, icon: "document.on.document", label: "Copy", title: true, action: #selector(copyShot))
-        setUp(saveButton, icon: "arrow.down.to.line", label: "Save", title: true, action: #selector(saveShot))
+        setUp(copyButton, label: "Copy", action: #selector(copyShot))
+        setUp(saveButton, label: "Save", action: #selector(saveShot))
         nextKeyView = controls.first
         for i in controls.indices { controls[i].nextKeyView = controls[(i + 1) % controls.count] }
         setAccessibilityElement(false)
@@ -496,12 +501,16 @@ private final class LargeCapturePanel: NSPanel {
     override var needsPanelToBecomeKey: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    private func setUp(_ button: NSButton, icon: String, label: String, title: Bool = false, action: Selector) {
+    private func setUp(_ button: NSButton, icon: String? = nil, label: String, action: Selector) {
         button.bezelStyle = .rounded
         button.isBordered = false
-        button.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
-        button.title = title ? label : ""
-        button.imagePosition = title ? .imageLeading : .imageOnly
+        if let icon {
+            button.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+            button.imagePosition = .imageOnly
+        } else {
+            button.title = label
+            button.imagePosition = .noImage
+        }
         button.font = .systemFont(ofSize: 12, weight: .semibold)
         button.controlSize = .small
         button.toolTip = label
@@ -514,32 +523,38 @@ private final class LargeCapturePanel: NSPanel {
     }
 
     private func restyle() {
-        layer?.backgroundColor = NSColor(calibratedWhite: 0.084, alpha: 1).cgColor
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.2).cgColor
+        layer?.backgroundColor = NSColor(srgbRed: 0.085, green: 0.11, blue: 0.15, alpha: 1).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
         for control in controls {
-            control.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+            control.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.14, blue: 0.20, alpha: 0.88).cgColor
+            control.layer?.borderWidth = 1
+            control.layer?.borderColor = NSColor.white.withAlphaComponent(0.34).cgColor
             control.contentTintColor = .white
             control.appearance = NSAppearance(named: .darkAqua)
         }
-        copyButton.layer?.backgroundColor = NSColor(calibratedRed: 0.25, green: 0.49, blue: 0.85, alpha: 1).cgColor
+        copyButton.layer?.backgroundColor = NSColor(srgbRed: 0.08, green: 0.36, blue: 0.46, alpha: 1).cgColor
     }
 
     override func layout() {
         super.layout()
         picture.frame = bounds.insetBy(dx: 1, dy: 1)
         scrim.frame = bounds
+        tint.frame = bounds
         let inset: CGFloat = 8
-        let control: CGFloat = 24
-        let top = max(inset, bounds.height - control - inset)
-        editButton.frame = CGRect(x: inset, y: top, width: control, height: control)
-        pinButton.frame = CGRect(x: inset + control + 5, y: top, width: control, height: control)
-        closeButton.frame = CGRect(x: bounds.width - inset - control, y: top, width: control, height: control)
-        enlargeButton.frame = CGRect(x: bounds.width - inset - 2 * control - 5, y: top, width: control, height: control)
-        let rowWidth = min(142, max(64, bounds.width - 2 * inset))
-        let buttonWidth = (rowWidth - 6) / 2
-        let leading = (bounds.width - rowWidth) / 2
-        copyButton.frame = CGRect(x: leading, y: inset, width: buttonWidth, height: 25)
-        saveButton.frame = CGRect(x: leading + buttonWidth + 6, y: inset, width: buttonWidth, height: 25)
+        let cornerSize = min(23, max(0, (bounds.height - 2 * inset - 4) / 2))
+        let right = bounds.width - inset - cornerSize
+        let top = bounds.height - inset - cornerSize
+        pinButton.frame = CGRect(x: inset, y: top, width: cornerSize, height: cornerSize)
+        closeButton.frame = CGRect(x: right, y: top, width: cornerSize, height: cornerSize)
+        editButton.frame = CGRect(x: inset, y: inset, width: cornerSize, height: cornerSize)
+        enlargeButton.frame = CGRect(x: right, y: inset, width: cornerSize, height: cornerSize)
+
+        let gap: CGFloat = 6
+        let actionHeight = min(26, max(0, (bounds.height - 2 * inset - gap) / 2))
+        let actionWidth = min(76, max(0, bounds.width - 2 * (inset + cornerSize + 4)))
+        let centerX = bounds.midX - actionWidth / 2
+        copyButton.frame = CGRect(x: centerX, y: bounds.midY + gap / 2, width: actionWidth, height: actionHeight)
+        saveButton.frame = CGRect(x: centerX, y: bounds.midY - gap / 2 - actionHeight, width: actionWidth, height: actionHeight)
     }
 
     override func updateTrackingAreas() {
@@ -555,10 +570,12 @@ private final class LargeCapturePanel: NSPanel {
     }
 
     func refresh() {
-        let accessible = NSWorkspace.shared.isVoiceOverEnabled || (window?.isKeyWindow == true && window?.firstResponder === self)
-        let reveal = (hovered || accessible) && down == nil && owner?.hasActiveGesture != true
+        let focused = window?.isKeyWindow == true &&
+            (window?.firstResponder === self || controls.contains { window?.firstResponder === $0 })
+        let accessible = NSWorkspace.shared.isVoiceOverEnabled || focused
+        let reveal = ((hovered || accessible) && owner?.hasActiveGesture != true) || showsControlsDuringPress
         scrim.isHidden = !reveal
-        scrim.alphaValue = 0.65
+        tint.isHidden = !reveal
         controls.forEach { $0.isHidden = !reveal }
         owner?.interactionChanged()
     }
@@ -578,24 +595,36 @@ private final class LargeCapturePanel: NSPanel {
         if event.clickCount == 2 {
             owner?.enlarge(snapshot)
         } else {
-            down = event.locationInWindow
-            owner?.pressState(true)
-            refresh()
+            beginPress(with: event, onControl: false)
         }
     }
 
-    override func mouseUp(with event: NSEvent) {
-        down = nil
-        owner?.pressState(false)
+    fileprivate func beginPress(with event: NSEvent, onControl: Bool) {
+        down = event.locationInWindow
+        showsControlsDuringPress = onControl
+        owner?.pressState(true)
         refresh()
     }
+
+    @discardableResult fileprivate func finishPress() -> Bool {
+        guard down != nil else { return false }
+        down = nil
+        showsControlsDuringPress = false
+        owner?.pressState(false)
+        refresh()
+        return true
+    }
+
+    override func mouseUp(with event: NSEvent) { finishPress() }
 
     override func mouseDragged(with event: NSEvent) {
         guard let down, hypot(event.locationInWindow.x - down.x, event.locationInWindow.y - down.y) >= 3 else { return }
         self.down = nil
+        showsControlsDuringPress = false
         let item = NSDraggingItem(pasteboardWriter: CaptureOverlayDrag.writer(for: snapshot, file: dragFile))
         item.setDraggingFrame(picture.frame, contents: picture.image)
         owner?.beginDrag()
+        refresh()
         let session = beginDraggingSession(with: [item], event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = true
     }
@@ -628,4 +657,26 @@ private final class LargeCapturePanel: NSPanel {
     @objc private func copyShot() { owner?.copyImage(snapshot) }
     @objc private func saveShot() { owner?.save(snapshot) }
     @objc private func enlarge() { owner?.enlarge(snapshot) }
+}
+
+
+/// Mouse movement from a hover action still belongs to the thumbnail. A click activates the button on release.
+@MainActor private final class PreviewActionButton: NSButton {
+    override var needsPanelToBecomeKey: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        (superview as? PreviewCard)?.beginPress(with: event, onControl: true)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        (superview as? PreviewCard)?.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        if (superview as? PreviewCard)?.finishPress() == true, inside, isEnabled {
+            sendAction(action, to: target)
+        }
+    }
 }
