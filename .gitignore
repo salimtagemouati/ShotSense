@@ -29,3 +29,5 @@ capture-demo/
 config.json
 *.ips
 *.xcresult/
+/graphify-out/
+!/reports/FULLSCREEN_MENU.md

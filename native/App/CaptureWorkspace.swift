@@ -2,12 +2,13 @@ import AppKit
 import Combine
 
 /// The staged bundle owns one disposable library. The same Python watch command also runs the installed organizer.
-@MainActor final class CaptureWorkspace: NSObject, NSMenuDelegate {
+@MainActor final class CaptureWorkspace: NSObject, NSMenuDelegate, @MainActor NSStatusItemExpandedInterfaceDelegate {
     static let shared = CaptureWorkspace()
     private let engine = NativeCaptureEngine()
     private let extendedPicker = NativeCapturePicker()
     private let menu = NSMenu(title: "ShotSense")
     private var statusItem: NSStatusItem?
+    private var statusCommands: StatusCommandsPanel?
     private weak var library: LibraryModel?
     private var openLibrary: (() -> Void)?
     private var openPreferences: (() -> Void)?
@@ -45,7 +46,7 @@ import Combine
         menu.delegate = self
         buildMenu()
         updateMenu()
-        item.menu = menu
+        item.expandedInterfaceDelegate = self
         CaptureShortcuts.shared.start({ [weak self] shortcut in
             switch shortcut {
             case .screen: self?.capture(.fullscreen, forceNoDelay: true)
@@ -96,6 +97,25 @@ import Combine
         } else {
             menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
         }
+    }
+
+    func statusItem(_ item: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
+        guard !tracking, let button = item.button, let window = button.window else {
+            session.cancel()
+            return
+        }
+        let frame = window.convertToScreen(button.convert(button.bounds, to: nil))
+        updateMenu()
+        menuWillOpen(menu)
+        let panel = StatusCommandsPanel(menu: menu) { session.cancel() }
+        statusCommands = panel
+        panel.show(below: frame)
+    }
+
+    func statusItemDidEndExpandedInterfaceSession(_ item: NSStatusItem, animated: Bool) {
+        statusCommands?.dismiss()
+        statusCommands = nil
+        menuDidClose(menu)
     }
 
     private func destination(_ bridge: Bridge) throws -> URL {
