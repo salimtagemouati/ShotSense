@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import importlib.metadata
+import os
 import plistlib
 import sysconfig
 import shutil
@@ -10,12 +11,13 @@ import sys
 import tempfile
 
 import build_app
+from daily_release import ORGANIZER_MODULES
 
 
 def main():
     root=build_app.ROOT
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=build_app.BUILD / "0.6.2-staging",
+    parser.add_argument("--output", type=Path, default=build_app.BUILD / "0.6.4-staging",
                         help="Destination directory for a new signed staging app")
     output = parser.parse_args().output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -33,13 +35,18 @@ def main():
                         '--onedir','--name','ShotSenseOrganizer','--osx-bundle-identifier',
                         build_app.BUNDLE_ID+'.organizer','--codesign-identity',build_app.SIGNING_IDENTITY,
                         '--paths',root,'--workpath',work/'freeze','--distpath',dist,'--specpath',work,
-                        root/'scripts/bundled_backend.py'],cwd=work,check=True)
+                        root/'scripts/bundled_backend.py'],cwd=work,check=True,
+                       env=os.environ | {'PYINSTALLER_CONFIG_DIR':str(work/'pyinstaller-cache')})
         shutil.move(dist/'ShotSenseOrganizer.app',helpers/'ShotSenseOrganizer.app')
         native=helpers/'screenshot-helper'
         subprocess.run(['xcrun','swiftc','-swift-version','5','-O','-parse-as-library',
                         '-target','arm64-apple-macos27.0',root/'native/Helper.swift','-o',native],check=True)
         subprocess.run(['codesign','--force','--sign',build_app.SIGNING_IDENTITY,native],check=True)
         shutil.rmtree(contents/'Resources/backend')
+        upgrade = contents/'Resources/OrganizerUpdate'
+        upgrade.mkdir()
+        for name in ORGANIZER_MODULES:
+            shutil.copy2(root/'screenshot_manager'/name,upgrade/name)
         # Notices for the CPython/Homebrew runtime used by this build recipe.
         notices = contents / 'Resources' / 'Licenses'
         notices.mkdir()

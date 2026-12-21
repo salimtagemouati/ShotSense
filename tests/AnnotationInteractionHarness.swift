@@ -14,7 +14,7 @@ import SwiftUI
         window.isReleasedWhenClosed = false
         window.title = "ShotSense Editor QA"
         window.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
-        window.contentView = NSHostingView(rootView: AnnotationEditor(session: harness.session))
+        window.contentView = NSHostingView(rootView: AnnotationEditor(session: harness.session).background(Color(nsColor: .windowBackgroundColor)))
         window.center()
         window.makeKeyAndOrderFront(nil)
         if !CommandLine.arguments.contains("--interactive") {
@@ -47,7 +47,7 @@ import SwiftUI
         func getViewport() -> AnnotationViewport {
             let document = session.document
             let fit = AnnotationGeometry.fit(content: document.outputSize, in: canvas.bounds.insetBy(dx: 24, dy: 20))
-            return AnnotationViewport(fit: fit, region: document.imageBounds, padding: document.state.effectivePadding)
+            return AnnotationViewport(fit: fit, region: document.imageBounds, padding: document.state.effectivePadding, orientation: document.state.orientation)
         }
         func at(_ point: CGPoint) -> CGPoint { canvas.convert(getViewport().viewPoint(point), to: nil) }
         func pointer(_ kind: NSEvent.EventType, _ pixel: CGPoint) {
@@ -147,6 +147,57 @@ import SwiftUI
         try await Task.sleep(for: .milliseconds(120))
         if CommandLine.arguments.contains("--light") { try save("annotation-crop-light.png") }
 
+        session.use(.draw(.arrow))
+        session.arrowStyle = .double
+        session.bend = -0.5
+        try await Task.sleep(for: .milliseconds(80))
+        gesture(CGPoint(x: 234, y: 310), CGPoint(x: 600, y: 295))
+        let arrow = session.document.state.marks.last!
+        try check(arrow.bend == -0.5 && arrow.arrowStyle == .double, "Curved double arrow must use its inspector settings")
+        press(35, character: "p")
+        try await Task.sleep(for: .milliseconds(60))
+        pointer(.leftMouseDown, CGPoint(x: 490, y: 450))
+        pointer(.leftMouseDragged, CGPoint(x: 520, y: 485))
+        pointer(.leftMouseDragged, CGPoint(x: 565, y: 443))
+        pointer(.leftMouseUp, CGPoint(x: 615, y: 510))
+        let pen = session.document.state.marks.last!
+        try check(pen.tool == .pen && pen.samples.count >= 3, "Pen must record the curved gesture")
+        session.use(.draw(.ellipse))
+        session.filled = true
+        try await Task.sleep(for: .milliseconds(60))
+        gesture(CGPoint(x: 710, y: 345), CGPoint(x: 763, y: 396))
+        press(9, character: "v")
+        try await Task.sleep(for: .milliseconds(60))
+        gesture(CGPoint(x: 735, y: 370), CGPoint(x: 746, y: 383))
+        try check(session.selectedMark?.filled == true, "Filled shape must be movable by its interior")
+        session.select(arrow.id)
+        try await Task.sleep(for: .milliseconds(100))
+        try save(CommandLine.arguments.contains("--light") ? "annotation-tools-light.png" : "annotation-tools-dark.png")
+
+        session.document.update { $0.orientation.rotateRight(); $0.orientation.flipHorizontal() }
+        session.cropRatio = .wide
+        session.use(.crop)
+        try await Task.sleep(for: .milliseconds(80))
+        gesture(CGPoint(x: 200, y: 220), CGPoint(x: 600, y: 560))
+        let size = session.document.outputSize
+        try check(size.width * 9 == size.height * 16, "Rotated canvas crop respects the selected 16:9 ratio")
+        session.undo()
+        try check(session.document.state.orientation.swapsAxes, "Undo preserves earlier orientation")
+
+        session.use(.draw(.blur))
+        try await Task.sleep(for: .milliseconds(80))
+        gesture(CGPoint(x: 395, y: 395), CGPoint(x: 540, y: 605))
+        session.use(.draw(.pixelate))
+        try await Task.sleep(for: .milliseconds(80))
+        gesture(CGPoint(x: 600, y: 197), CGPoint(x: 870, y: 380))
+        let end = ContinuousClock.now + .seconds(5)
+        while !(canvas.accessibilityValue() as? String ?? "").contains("image effects ready") && ContinuousClock.now < end {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try check((canvas.accessibilityValue() as? String ?? "").contains("image effects ready") && session.error == nil,
+                  "Editor must present both asynchronously rendered visual effects")
+        try save(CommandLine.arguments.contains("--light") ? "annotation-effects-light.png" : "annotation-effects-dark.png")
+
         let preview = CaptureOverlay.shared
         preview.show(snapshot: session.snapshot, on: window.screen, capturedAtUptime: nil, visible: false) { _ in }
         func appeared(_ title: String) -> Bool {
@@ -154,6 +205,10 @@ import SwiftUI
         }
         try check(preview.canRestore && !appeared("Quick Access Preview"), "A hidden capture must be restorable")
         preview.restore()
+        let restoreDeadline = ContinuousClock.now + .seconds(3)
+        while !appeared("Quick Access Preview") && ContinuousClock.now < restoreDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         try check(appeared("Quick Access Preview"), "Restore must show the floating preview")
         preview.suspendForCapture()
         try check(!appeared("Quick Access Preview"), "Capture preparation must hide the preview")

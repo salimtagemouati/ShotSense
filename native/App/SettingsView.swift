@@ -7,8 +7,20 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     case shortcuts = "Shortcuts"
     case preview = "Quick Access"
     case library = "Library"
+    case automation = "Automation"
 
     var id: Self { self }
+
+    var icon: (String, Color) {
+        switch self {
+        case .general: ("gearshape.fill", .gray)
+        case .capture: ("camera.fill", .blue)
+        case .shortcuts: ("command", .indigo)
+        case .preview: ("rectangle.on.rectangle.fill", .green)
+        case .library: ("photo.stack.fill", .orange)
+        case .automation: ("wand.and.stars", .purple)
+        }
+    }
 }
 
 struct SettingsView: View {
@@ -16,11 +28,25 @@ struct SettingsView: View {
     @ViewState private var page = SettingsPage.general
     @ViewState private var shortcutSearch = ""
     @ViewState private var captureAllowed = false
-    @AppStorage(CapturePreferences.actionKey) private var captureAction = CaptureAction.preview
     @AppStorage(CapturePreferences.delayKey) private var delay = 0
     @AppStorage(CapturePreferences.cursorKey) private var showCursor = false
+    @AppStorage(CapturePreferences.freezeKey) private var freezeScreen = false
+    @AppStorage(CapturePreferences.crosshairKey) private var crosshair = true
+    @AppStorage(CapturePreferences.magnifierKey) private var magnifier = true
+    @AppStorage(CapturePreferences.persistAreaKey) private var persistArea = false
     @AppStorage(CapturePreferences.reviewKey) private var reviewArea = false
-    @AppStorage("shotsense.text.keepLineBreaks") private var keepLineBreaks = true
+    @AppStorage(RecordingPreferences.countdownKey) private var recordingCountdown = 3
+    @AppStorage(CapturePreferences.windowShadowKey) private var windowShadow = true
+    @AppStorage(CapturePreferences.soundKey) private var captureSound = true
+    @AppStorage(CapturePreferences.standardResolutionKey) private var standardResolution = false
+    @AppStorage(CapturePreferences.windowBackgroundKey) private var windowBackground = WindowBackground.transparent.rawValue
+    @AppStorage(CapturePreferences.windowPaddingKey) private var windowPadding = 48
+    @AppStorage(RecordingPreferences.videoFPSKey) private var videoFPS = 30
+    @AppStorage(RecordingPreferences.gifFPSKey) private var gifFPS = 15
+    @AppStorage(RecordingPreferences.gifLimitKey) private var gifSeconds = 30
+    @AppStorage(RecordingPreferences.afterKey) private var afterRecording = "preview"
+    @AppStorage(RecordingPreferences.resolutionKey) private var videoHeight = 0
+    @AppStorage(RecordingPreferences.codecKey) private var videoCodec = "h264"
 
     init(model: LibraryModel, initialPage: SettingsPage = .general) {
         self.model = model
@@ -28,34 +54,36 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Image(systemName: "viewfinder")
-                    .font(.title2.weight(.medium))
-                    .foregroundStyle(.white)
-                    .frame(width: 38, height: 38)
-                    .background(.blue.gradient, in: RoundedRectangle(cornerRadius: 10))
-                    .accessibilityHidden(true)
-                Text("ShotSense").font(.headline).lineLimit(1).fixedSize()
-                Spacer(minLength: 18)
-                Picker("Settings category", selection: $page) {
-                    ForEach(SettingsPage.allCases) { page in
-                        Text(page.rawValue).tag(page)
-                    }
+        HStack(spacing: 0) {
+            List(SettingsPage.allCases, selection: $page) { section in
+                Label {
+                    Text(section.rawValue)
+                } icon: {
+                    Image(systemName: section.icon.0)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 24, height: 24)
+                        .background(section.icon.1, in: RoundedRectangle(cornerRadius: 6))
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .frame(maxWidth: 490)
-                .accessibilityLabel("Settings category")
+                .padding(.vertical, 4)
+                .tag(section)
             }
-            .padding(.horizontal, 24)
-            .padding(.vertical, 18)
-            .background(.bar)
+            .listStyle(.sidebar)
+            .accessibilityLabel("Settings categories")
+            .frame(width: 194)
             Divider()
-            pageBody
+            VStack(alignment: .leading, spacing: 0) {
+                Text(page.rawValue)
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.horizontal, 22)
+                    .padding(.top, 18)
+                pageBody
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(width: 690, height: 500)
+        .toggleStyle(.switch)
+        .frame(width: 760, height: 530)
         .task { captureAllowed = CGPreflightScreenCaptureAccess() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             captureAllowed = CGPreflightScreenCaptureAccess()
@@ -95,6 +123,7 @@ struct SettingsView: View {
                 case .capture: capture
                 case .preview: preview
                 case .library: library
+                case .automation: AutomationSettings(bridge: model.bridge)
                 case .shortcuts: EmptyView()
                 }
             }
@@ -114,6 +143,7 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
             }
+            OpenAtLoginSection()
             Section {
                 LabeledContent("Screen capture", value: captureAllowed ? "Allowed" : "Permission needed")
             } header: {
@@ -126,17 +156,7 @@ struct SettingsView: View {
 
     private var capture: some View {
         Group {
-            Section {
-                Picker("After taking a screenshot", selection: $captureAction) {
-                    ForEach(CaptureAction.allCases, id: \.self) { action in
-                        Text(action.title).tag(action)
-                    }
-                }
-            } header: {
-                Text("After Capture")
-            } footer: {
-                Text("ShotSense saves captures to your library. Capture Area & Copy always copies the image.")
-            }
+            AfterCaptureSettings()
             Section("Capture Options") {
                 Picker("Default delay", selection: $delay) {
                     ForEach(CapturePreferences.delays, id: \.self) { seconds in
@@ -145,6 +165,66 @@ struct SettingsView: View {
                 }
                 Toggle("Include pointer in full-screen captures", isOn: $showCursor)
                 Toggle("Review area before taking a screenshot", isOn: $reviewArea)
+                Toggle("Add shadow to window captures", isOn: $windowShadow)
+                Picker("Window capture background", selection: $windowBackground) {
+                    ForEach(WindowBackground.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
+                }
+                if windowBackground != WindowBackground.transparent.rawValue {
+                    Picker("Window padding", selection: $windowPadding) {
+                        Text("Small").tag(24)
+                        Text("Medium").tag(48)
+                        Text("Large").tag(80)
+                    }
+                }
+                Toggle("Play sound on capture", isOn: $captureSound)
+                Toggle(isOn: $standardResolution) {
+                    Text("Save Retina captures at 1×")
+                    Text("Halves the pixel size on Retina displays for smaller files. Capture Text still reads full-resolution pixels.")
+                }
+            }
+            Section("Area Selection") {
+                Toggle("Freeze screen while selecting an area", isOn: $freezeScreen)
+                Toggle(isOn: $crosshair) {
+                    Text("Show crosshair")
+                    Text("Guide lines and the capture hint follow the pointer. Turn off for a minimal selector that shows only the pointer and the selection size.")
+                }
+                Toggle("Show magnifier", isOn: $magnifier)
+                Toggle("Remember area across launches", isOn: $persistArea)
+                    .onChange(of: persistArea) {
+                        if !persistArea { UserDefaults.standard.removeObject(forKey: CapturePreferences.savedAreaKey) }
+                    }
+            }
+            CaptureTextSettings()
+            Section {
+                Picker("Countdown", selection: $recordingCountdown) {
+                    ForEach(RecordingPreferences.countdowns, id: \.self) { Text($0 == 0 ? "Off" : "\($0) seconds").tag($0) }
+                }
+                Picker("Video frame rate", selection: $videoFPS) {
+                    ForEach(RecordingPreferences.videoRates, id: \.self) { Text("\($0) fps").tag($0) }
+                }
+                Picker("Video resolution", selection: $videoHeight) {
+                    ForEach(RecordingPreferences.resolutions, id: \.self) { Text($0 == 0 ? "Full (up to 4K)" : "\($0)p").tag($0) }
+                }
+                Picker(selection: $videoCodec) {
+                    Text("H.264 (most compatible)").tag("h264")
+                    Text("HEVC (smaller files)").tag("hevc")
+                } label: {
+                    Text("Video format")
+                }
+                Picker("GIF frame rate", selection: $gifFPS) {
+                    ForEach(RecordingPreferences.gifRates, id: \.self) { Text("\($0) fps").tag($0) }
+                }
+                Picker("GIF length limit", selection: $gifSeconds) {
+                    ForEach(RecordingPreferences.gifLimits, id: \.self) { Text("\($0) seconds").tag($0) }
+                }
+                Picker("After recording", selection: $afterRecording) {
+                    Text("Save to Movies and show preview").tag("preview")
+                    Text("Ask where to save").tag("save")
+                }
+            } header: {
+                Text("Recording")
+            } footer: {
+                Text("Pause and resume from the recording controls. While recording, the menu bar shows the elapsed time; click it to stop.")
             }
             Section("Image Output") {
                 LabeledContent("Library format", value: "PNG · Native resolution")
@@ -180,19 +260,14 @@ struct SettingsView: View {
                     LabeledContent("Recognition languages", value: health.preferences.ocr_languages.joined(separator: ", "))
                     LabeledContent("Finder tags", value: health.preferences.tags ? "Enabled" : "Disabled")
                     LabeledContent("On-device model assistance", value: health.preferences.foundation_models ? "When text is ambiguous" : "Disabled")
+                    LabeledContent("Original pixels for model assistance", value: health.preferences.foundation_model_pixels == true ? "Enabled" : "Disabled")
                     LabeledContent("Grace period", value: "\(health.preferences.grace_seconds.formatted()) seconds")
                 } else {
                     Text("Library configuration unavailable").foregroundStyle(.secondary)
                 }
                 Button("Refresh Library Status") { Task { await model.refreshHealth() } }
             }
-            Section {
-                Toggle("Keep line breaks when copying recognized text", isOn: $keepLineBreaks)
-            } header: {
-                Text("Text Clipboard")
-            } footer: {
-                Text("This changes clipboard formatting for indexed text. Library search and recognition are unaffected.")
-            }
+
         }
     }
 
@@ -215,5 +290,46 @@ private struct RestorePreviewButton: View {
     var body: some View {
         Button("Restore Preview") { overlay.restore() }
             .disabled(!overlay.canRestore)
+    }
+}
+
+private struct OpenAtLoginSection: View {
+    @ViewState private var enabled = LoginItem.isEnabled
+    @ViewState private var error: String?
+    @ViewState private var busy = false
+
+    var body: some View {
+        Section("Startup") {
+            ShowInDockToggle()
+            Toggle(isOn: Binding(get: { enabled }, set: { change($0) })) {
+                Text("Open ShotSense at login")
+                Text(LoginItem.isInstalledCopy ? "Starts quietly in the menu bar so shortcuts work right after you log in."
+                                               : "Available in the copy installed in your Applications folder.")
+            }
+            .disabled(busy || !LoginItem.isInstalledCopy)
+            if let error { Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+        }
+        .onAppear { enabled = LoginItem.isEnabled }
+    }
+
+    private func change(_ value: Bool) {
+        busy = true
+        error = nil
+        Task {
+            do { try await LoginItem.set(value) } catch { self.error = error.localizedDescription }
+            enabled = LoginItem.isEnabled
+            busy = false
+        }
+    }
+}
+
+private struct ShowInDockToggle: View {
+    @AppStorage(DockPolicy.showInDockKey) private var showInDock = false
+    var body: some View {
+        Toggle(isOn: $showInDock) {
+            Text("Show ShotSense in the Dock")
+            Text("Off: ShotSense stays in the menu bar and appears in the Dock only while the Library or Settings is open.")
+        }
+        .onChange(of: showInDock) { DockPolicy.update() }
     }
 }

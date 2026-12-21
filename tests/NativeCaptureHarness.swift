@@ -5,6 +5,9 @@ import ImageIO
 struct Capture {
     let filename, current_path, identity, signature: String
     let available: Bool
+    var file_revision: String? = nil
+    var root_identity: String? = nil
+    var root_path: String? = nil
 }
 struct BridgeError: LocalizedError {
     let message: String
@@ -44,6 +47,7 @@ struct BridgeError: LocalizedError {
         let frame = NativeCaptureFrame(image: image, capturedAt: Date(timeIntervalSince1970: 1781000000),
             completedAt: 2, selectionCompletedAt: 1, displayID: 1, sourceApp: "ShotSense Fixture",
             attribution: "verified-window-owner", mode: .window)
+        try await checkAfterCapture(frame)
         let snapshot = try await frame.snapshot()
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
@@ -80,4 +84,73 @@ struct BridgeError: LocalizedError {
         }
         print("PASS coordinates, display identity/scale/rotation, reselection error, permission denial, cancel, clipboard before one publication, exclusive immutable PNGs")
     }
+    @MainActor private static func checkAfterCapture(_ frame: NativeCaptureFrame) async throws {
+        let suite = "local.shotsense.capture.qa." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for (old, migrated) in [(CaptureAction.preview, AfterCapture.preview), (.pin, .pin),
+                                (.annotate, .annotate), (.copy, .copy)] {
+            defaults.set(old.rawValue, forKey: CapturePreferences.actionKey)
+            precondition(AfterCapture.read(defaults) == migrated.union(.save))
+            precondition(defaults.object(forKey: AfterCapture.key) == nil)
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var published = 0
+        for mask in 0...31 {
+            let plan = AfterCapture(rawValue: mask)
+            let expectedValid = mask != 0 && mask & 24 != 24
+            precondition(plan.isValid == expectedValid)
+            guard expectedValid else { continue }
+            defaults.set(mask, forKey: AfterCapture.key)
+            precondition(AfterCapture.read(UserDefaults(suiteName: suite)!) == plan)
+            let only = plan.resolved(clipboardOnly: true, forceSave: true)
+            precondition(only.contains(.copy) && only.subtracting([.copy, .preview]).isEmpty)
+            var performed: AfterCapture = []
+            var snapshots = Set<UUID>()
+            try await plan.deliver(frame) { shot, visible in
+                snapshots.insert(shot.id)
+                if visible { performed.insert(.preview) }
+            } copySnapshot: { shot in
+                precondition(performed.insert(.copy).inserted)
+                snapshots.insert(shot.id)
+            } openSnapshot: { shot, action in
+                precondition(performed.insert(action).inserted)
+                snapshots.insert(shot.id)
+            } saveSnapshot: { shot in
+                precondition(performed.insert(.save).inserted)
+                snapshots.insert(shot.id)
+                _ = try NativeCapturePublisher.publish(shot, frame: frame, in: folder)
+                published += 1
+            }
+            precondition(performed == plan && snapshots.count == 1)
+            let entries = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            precondition(entries.count == published)
+        }
+        precondition(AfterCapture.pin.toggling(.annotate, enabled: true) == .annotate)
+        precondition(AfterCapture.copy.toggling(.copy, enabled: false) == .copy)
+        var retained: CaptureSnapshot?
+        var saves = 0
+        do {
+            try await AfterCapture([.copy, .pin, .save]).deliver(frame) { shot, visible in
+                precondition(visible)
+                retained = shot
+            } copySnapshot: { _ in throw POSIXError(.EIO) }
+              openSnapshot: { _, _ in throw POSIXError(.EBUSY) }
+              saveSnapshot: { _ in saves += 1; throw POSIXError(.ENOSPC) }
+            fatalError("Partial failure was lost")
+        } catch is NativeCapturePublicationFailure {}
+        precondition(retained != nil && saves == 1)
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await AfterCapture.save.deliver(frame) { _, _ in fatalError("cancelled preview") }
+                copySnapshot: { _ in fatalError("cancelled copy") }
+                openSnapshot: { _, _ in fatalError("cancelled editor") }
+                saveSnapshot: { _ in fatalError("cancelled save") }
+        }
+        do { try await cancelled.value; fatalError("cancelled capture completed") } catch is CancellationError {}
+        print("PASS all 23 valid After Capture combinations, migration, command overrides, publication counts, cancellation and partial failure recovery")
+    }
+
 }

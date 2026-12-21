@@ -1,4 +1,5 @@
 """Test uninstall safety and install warm-up gating in a disposable home."""
+import fcntl
 import importlib.util
 import plistlib
 import subprocess
@@ -49,6 +50,22 @@ class DeploymentTests(unittest.TestCase):
         # The temporary path cannot match any user's running app.
         with patch.object(module.subprocess, 'check_output', side_effect=[executable, '', '']):
             module.stop_app(bundle)
+
+    def test_daily_deployment_refuses_concurrent_and_interrupted_updates(self):
+        release = script('daily_release')
+        with patch.object(release, 'ORGANIZER', self.base), patch.object(release, 'run_command') as perform:
+            with patch.object(sys, 'argv', ['daily_release', 'backup', str(self.home/'new')]):
+                with (self.base/'update.lock').open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    with self.assertRaises(BlockingIOError):
+                        release.main()
+                for marker, message in [('daily-deployment.json', 'Resume'), ('update-in-progress.json', 'Recover')]:
+                    path = self.base/marker
+                    path.write_text('{}')
+                    with self.assertRaisesRegex(ValueError, message):
+                        release.main()
+                    path.unlink()
+            perform.assert_not_called()
 
     def test_loaded_job_is_unloaded_before_removal(self):
         calls=self.uninstall([0,113])

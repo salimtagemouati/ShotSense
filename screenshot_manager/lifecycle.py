@@ -39,7 +39,7 @@ class Service:
             if time.monotonic()>=deadline:raise RuntimeError('LaunchAgent did not unload')
             time.sleep(.1)
     @contextmanager
-    def stopped_for_operation(self):
+    def stopped_for_operation(self, *, restart_after=True):
         status=self.status();restart=status['loaded']
         if restart:subprocess.run(['/bin/launchctl','bootout',self.target],check=True,capture_output=True,timeout=10)
         try:
@@ -53,7 +53,7 @@ class Service:
                     time.sleep(.05)
             yield
         finally:
-            if restart:subprocess.run(['/bin/launchctl','bootstrap',self.domain,str(self.plist)],check=True,capture_output=True,timeout=10)
+            if restart and restart_after:subprocess.run(['/bin/launchctl','bootstrap',self.domain,str(self.plist)],check=True,capture_output=True,timeout=10)
 
     def start(self):
         """Resume also restarts an owned job that exited successfully or was unloaded."""

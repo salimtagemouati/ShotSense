@@ -54,9 +54,9 @@ class Product(unittest.TestCase):
         self.assertFalse(second['has_more']);self.assertFalse(set(x['id'] for x in page['items']) & set(x['id'] for x in second['items']))
         self.assertEqual(library.listing(self.config,category='Career')['total'],0)
         self.assertEqual(library.listing(self.config,scope='attention')['total'],0)
-    def test_changed_and_symlink_files_disable_actions(self):
+    def test_changed_regular_file_stays_actionable_and_symlink_does_not(self):
         p,r=self.capture();self.assertTrue(library.inspect(self.config,r['id'])['available'])
-        p.write_bytes(b'changed');self.assertFalse(library.inspect(self.config,r['id'])['available'])
+        p.write_bytes(b'changed');item=library.inspect(self.config,r['id']);self.assertTrue(item['available']);self.assertFalse(item['metadata_current'])
         p.unlink();p.symlink_to(self.base/'other');self.assertFalse(library.inspect(self.config,r['id'])['available'])
     def test_live_view_reflects_disk_without_dropping_history(self):
         first,row=self.capture()

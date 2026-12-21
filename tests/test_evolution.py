@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from test_product import LocalNative, png
 from screenshot_manager import library
-from screenshot_manager.engine import DEFAULTS, Store
+from screenshot_manager.engine import DEFAULTS, Store, sha256
 
 class Evolution(unittest.TestCase):
     def setUp(self):
@@ -28,7 +28,7 @@ class Evolution(unittest.TestCase):
             self.assertEqual(library.inspect(self.config,self.r['id'])['display_title'],self.p.name)
     def test_full_text_readonly_and_not_excerpt(self):
         text='projet réunion '*700
-        self.s.update(self.r['id'],ocr=text)
+        self.s.update(self.r['id'],ocr=text,hash=sha256(self.p))
         before=self.s.db.execute('PRAGMA schema_version').fetchone()[0]
         value=library.recognized_text(self.config,self.r['id'])
         self.assertEqual(value['text'],text)

@@ -62,10 +62,10 @@ class Fixture(unittest.TestCase):
         self.store.undo(journal);self.assertEqual(self.store.db.execute('SELECT duration_seconds FROM journal WHERE id=?',(journal,)).fetchone()[0],duration)
     def test_slow_success_and_timeout_log_dimensions_without_content(self):
         native=Native(self.config);result=SimpleNamespace(returncode=0,stdout=json.dumps({'text':'private text','width':1200,'height':600,'ocr_width':1600,'ocr_height':1600}))
-        with patch('screenshot_manager.native.subprocess.run',return_value=result),patch('screenshot_manager.native.time.monotonic',side_effect=[0,11]),self.assertLogs(native.log,level='WARNING') as logs:
+        with patch('screenshot_manager.native.Native._worker_call',return_value=result),patch('screenshot_manager.native.time.monotonic',side_effect=[0,11]),self.assertLogs(native.log,level='WARNING') as logs:
             native.call('ocr',self.image)
         self.assertIn('input=1200x600 ocr=1600x1600 status=completed',logs.output[0]);self.assertNotIn('private text',logs.output[0])
-        with patch('screenshot_manager.native.subprocess.run',side_effect=subprocess.TimeoutExpired('ocr',150)),patch('screenshot_manager.native.time.monotonic',side_effect=[0,151]),self.assertLogs(native.log,level='WARNING') as logs:
+        with patch('screenshot_manager.native.Native._worker_call',side_effect=subprocess.TimeoutExpired('ocr',150)),patch('screenshot_manager.native.time.monotonic',side_effect=[0,151]),self.assertLogs(native.log,level='WARNING') as logs:
             with self.assertRaises(Retryable):native.call('ocr',self.image)
         self.assertIn('status=timeout',logs.output[0]);self.assertIn('input=1200x600',logs.output[0])
     def test_status_pending_and_last_five_renames(self):

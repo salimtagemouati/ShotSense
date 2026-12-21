@@ -51,7 +51,7 @@ struct CaptureShortcutsHarness {
         precondition(manager.selections[.window] == key && manager.feedback[.window] == nil)
         manager.set(0, for: .window)
         precondition(prefs.integer(forKey: "capture.shortcut.window") == 0)
-        for action in [CaptureShortcutAction.areaCopy, .previousArea] {
+        for action in [CaptureShortcutAction.areaCopy, .previousArea, .captureText] {
             precondition(prefs.object(forKey: "capture.shortcut.\(action.rawValue)") == nil)
             manager.set(key, for: action)
             precondition(manager.selections[action] == key)

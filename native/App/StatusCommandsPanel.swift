@@ -3,9 +3,10 @@ import AppKit
 /// Give the commands themselves a window on the active Space. A separately tracked
 /// NSMenu can otherwise be placed on the Space containing the library window.
 @MainActor final class StatusCommandsPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate {
-    private let commands = NSTableView()
+    private let commands = HoverTableView()
     private let scroller = NSScrollView()
     private var menus: [NSMenu]
+    private var parentRows: [Int] = []
     private var rows: [NSMenuItem] = []
     private let endSession: () -> Void
     private var outsideClick: Any?
@@ -50,6 +51,8 @@ import AppKit
         commands.style = .plain
         commands.intercellSpacing = .zero
         commands.selectionHighlightStyle = .regular
+        // A menu highlights the command under the pointer; the click then confirms it.
+        commands.hoverChanged = { [weak self] row in self?.hover(row) }
         commands.focusRingType = .none
         let column = NSTableColumn(identifier: .init("Command"))
         commands.addTableColumn(column)
@@ -82,6 +85,8 @@ import AppKit
         closing = true
         if let outsideClick { NSEvent.removeMonitor(outsideClick) }
         if let spaceChange { NSWorkspace.shared.notificationCenter.removeObserver(spaceChange) }
+        outsideClick = nil
+        spaceChange = nil
         orderOut(nil)
     }
 
@@ -98,8 +103,8 @@ import AppKit
             back.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: nil)
             rows.insert(back, at: 0)
         }
-        commands.reloadData()
         commands.deselectAll(nil)
+        commands.reloadData()
         let width = min(345, displayBounds.width)
         let height = min(topLeft.y - displayBounds.minY - 8,
                          rows.indices.reduce(CGFloat(10)) { $0 + tableView(commands, heightOfRow: $1) })
@@ -108,7 +113,17 @@ import AppKit
         if !rows.isEmpty { commands.scrollRowToVisible(0) }
     }
 
+    private func hover(_ row: Int?) {
+        guard let row, rows.indices.contains(row), tableView(commands, shouldSelectRow: row) else {
+            if commands.selectedRow >= 0 { commands.deselectAll(nil) }
+            return
+        }
+        if commands.selectedRow != row { commands.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { MenuRowView() }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         rows[row].isSeparatorItem ? 9 : 26
@@ -147,12 +162,26 @@ import AppKit
 
     private func choose(_ row: Int) {
         guard rows.indices.contains(row), tableView(commands, shouldSelectRow: row) else { return }
-        if menus.count > 1 && row == 0 { menus.removeLast(); reload(); return }
+        if menus.count > 1 && row == 0 { goBack(); return }
         let item = rows[row]
-        if let submenu = item.submenu { menus.append(submenu); reload(); return }
+        if let submenu = item.submenu {
+            parentRows.append(row)
+            menus.append(submenu)
+            reload()
+            return
+        }
         guard let action = item.action else { return }
         endSession()
         NSApp.sendAction(action, to: item.target, from: item)
+    }
+
+    private func goBack() {
+        guard let row = parentRows.popLast() else { return }
+        menus.removeLast()
+        reload()
+        guard rows.indices.contains(row) else { return }
+        commands.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        commands.scrollRowToVisible(row)
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -160,13 +189,77 @@ import AppKit
             switch event.keyCode {
             case 53: endSession(); return
             case 36, 76: choose(commands.selectedRow); return
-            case 123 where menus.count > 1: menus.removeLast(); reload(); return
+            case 123 where menus.count > 1: goBack(); return
             case 124 where rows.indices.contains(commands.selectedRow) && rows[commands.selectedRow].submenu != nil:
                 choose(commands.selectedRow); return
             default: break
             }
         }
         super.sendEvent(event)
+    }
+}
+
+/// Reports the row under the pointer while the nonactivating panel is shown.
+@MainActor final class HoverTableView: NSTableView {
+    var hoverChanged: ((Int?) -> Void)?
+    private var tracking: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        // activeAlways: ShotSense is not the active app while the menu is open over another app.
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseMoved(with event: NSEvent) { report(event) }
+    override func mouseEntered(with event: NSEvent) { report(event) }
+    override func mouseExited(with event: NSEvent) { hoverChanged?(nil) }
+    override func reloadData() {
+        super.reloadData()
+        // The pointer may already rest over a row of the newly shown submenu.
+        guard let window else { return }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        hoverChanged?(visibleRect.contains(point) ? row(at: point) : nil)
+    }
+
+    private func report(_ event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let index = row(at: point)
+        hoverChanged?(index >= 0 ? index : nil)
+    }
+}
+
+/// A rounded, menu-style highlight with contrasting text and symbols.
+@MainActor private final class MenuRowView: NSTableRowView {
+    override var isSelected: Bool { didSet { updateContents() } }
+    override var isEmphasized: Bool { get { true } set {} }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none else { return }
+        NSColor.controlAccentColor.setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 5, yRadius: 5).fill()
+    }
+
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        updateContents()
+    }
+
+    private func updateContents() {
+        func visit(_ view: NSView) {
+            if let field = view as? NSTextField {
+                if field.identifier == nil { field.identifier = .init(field.textColor == .labelColor ? "primary" : "secondary") }
+                field.textColor = isSelected ? .alternateSelectedControlTextColor
+                    : field.identifier?.rawValue == "primary" ? .labelColor : .secondaryLabelColor
+            } else if let image = view as? NSImageView {
+                image.contentTintColor = isSelected ? .alternateSelectedControlTextColor : nil
+            }
+            view.subviews.forEach(visit)
+        }
+        subviews.forEach(visit)
     }
 }
 

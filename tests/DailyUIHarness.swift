@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import ScreenCaptureKit
 
 @main enum DailyUIHarness {
     @MainActor static func main() {
@@ -71,6 +72,7 @@ import SwiftUI
             timestamp: now, windowNumber: window.windowNumber, context: nil, eventNumber: 1, trackingNumber: 0, userData: nil)!
         newest.mouseEntered(with: entered)
         try save(content, to: output.appendingPathComponent("shotsense-overlay-hover.png"))
+        try save(newest, to: output.appendingPathComponent("shotsense-card.png"))
         guard let hit = content.hitTest(point), hit === newest else {
             throw BridgeError(message: "The thumbnail did not receive the first mouse press.")
         }
@@ -86,6 +88,16 @@ import SwiftUI
         guard !overlay.hasActiveGesture else { throw BridgeError(message: "The press lifetime did not release.") }
         newest.mouseEntered(with: entered)
         let actions = newest.subviews.compactMap { $0 as? NSButton }
+        let corners = [("Pin to Screen", false, true), ("Close Preview", true, true),
+                       ("Annotate", false, false), ("Share Screenshot", true, false)]
+        for (label, right, top) in corners {
+            guard let button = actions.first(where: { $0.accessibilityLabel() == label }),
+                  !button.isHidden, button.image != nil, button.frame.width == button.frame.height,
+                  (button.frame.midX > newest.bounds.midX) == right,
+                  (button.frame.midY > newest.bounds.midY) == top else {
+                throw BridgeError(message: "Incorrect Quick Access corner control: \(label).")
+            }
+        }
         guard let copy = actions.first(where: { $0.title == "Copy" }),
               let save = actions.first(where: { $0.title == "Save" }),
               !copy.isHidden && !save.isHidden, copy.frame.midX == newest.bounds.midX,
@@ -111,15 +123,43 @@ import SwiftUI
         print("PASS: three native cards, centered hover actions, first press including on a control, held dismissal, and no key-window takeover")
     }
 
+    @MainActor static func saveSettingsWindow(_ window: NSWindow, to url: URL) async throws {
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let target = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else {
+            throw BridgeError(message: "The synthetic Settings window is unavailable.")
+        }
+        let filter = SCContentFilter(desktopIndependentWindow: target)
+        let config = SCScreenshotConfiguration()
+        config.width = Int((filter.contentRect.width * CGFloat(filter.pointPixelScale)).rounded())
+        config.height = Int((filter.contentRect.height * CGFloat(filter.pointPixelScale)).rounded())
+        config.showsCursor = false
+        config.ignoreShadows = true
+        config.dynamicRange = .sdr
+        let output = try await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config)
+        guard let image = output.sdrImage else { throw BridgeError(message: "No Settings window pixels were returned.") }
+        try CaptureSnapshot.png(image).write(to: url)
+    }
+
     @MainActor static func recordSettings(in output: URL) async throws {
-        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 690, height: 500), styleMask: [.titled],
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 760, height: 530), styleMask: [.titled],
                               backing: .buffered, defer: false)
-        let settings = NSHostingView(rootView: SettingsView(model: LibraryModel()).preferredColorScheme(.dark))
+        let settings = NSHostingView(rootView: SettingsView(model: LibraryModel()).preferredColorScheme(.light))
         window.contentView = settings
         window.orderFrontRegardless()
         defer { window.orderOut(nil) }
         try await Task.sleep(for: .milliseconds(200))
         try save(settings, to: output.appendingPathComponent("shotsense-settings.png"))
+        for (label, scheme) in [("light", ColorScheme.light), ("dark", .dark)] {
+            let capture = NSHostingView(rootView: SettingsView(model: LibraryModel(), initialPage: .capture)
+                .preferredColorScheme(scheme))
+            window.title = "ShotSense Settings"
+            window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            window.contentView = capture
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate()
+            try await Task.sleep(for: .milliseconds(220))
+            try await saveSettingsWindow(window, to: output.appendingPathComponent("after-capture-\(label).png"))
+        }
         let shortcuts = NSHostingView(rootView: SettingsView(model: LibraryModel(), initialPage: .shortcuts)
                                       .preferredColorScheme(.dark))
         window.contentView = shortcuts

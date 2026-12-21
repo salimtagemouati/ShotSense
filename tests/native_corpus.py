@@ -11,6 +11,8 @@ from screenshot_manager.engine import DEFAULTS
 from screenshot_manager.naming import filename
 base=pathlib.Path(sys.argv[1]).absolute();base.mkdir(parents=True,exist_ok=False)
 helper=ROOT/'native/screenshot-helper';native=Native(DEFAULTS|{'helper':str(helper)})
+# Original pixels reach the model only with the explicit opt-in.
+pixels=Native(DEFAULTS|{'helper':str(helper),'foundation_model_pixels':True})
 cases=[
  ('python','Visual Studio Code\nPython Traceback\nModuleNotFoundError: requests','rules','Development'),
  ('brave','Brave Privacy Settings\nBlock fingerprinting','rules','Personal'),
@@ -25,7 +27,7 @@ results=[]
 for key,text,method,category in cases:
  path=base/f'{key}.png'
  subprocess.run([str(helper),'render',str(path)],input=json.dumps({'text':text}),text=True,capture_output=True,check=True,timeout=15)
- start=time.monotonic();result=native.analyze(path);seconds=time.monotonic()-start
+ start=time.monotonic();result=(pixels if method=='foundation-image' else native).analyze(path);seconds=time.monotonic()-start
  assert result['method'] in ({'foundation-text','ocr-fallback'} if method=='foundation-text' else {method}),(key,result)
  if method=='rules':assert result['category']==category,(key,result)
  if key=='private':

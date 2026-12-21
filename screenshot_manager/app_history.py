@@ -43,8 +43,11 @@ class AppHistory:
         history=candidate['app'] if candidate else ''
         age=timestamp-candidate['timestamp'] if candidate else None
         ambiguous=any(s['kind']=='activation' and timestamp<s['timestamp']<timestamp+1 and s['app']!=history for s in self.samples)
-        trustworthy=bool(candidate and candidate['app'] and (candidate['kind']=='activation' or age<=1) and not ambiguous)
-        if trustworthy:chosen=history;source='capture-history';reason='last-activation-at-or-before-capture' if candidate['kind']=='activation' else 'poll-within-one-second'
+        cadence=candidate.get('cadence',1) if candidate else 1
+        freshness=min(30,cadence*1.25) if isinstance(cadence,(int,float)) and cadence>1 else 1
+        trustworthy=bool(candidate and candidate['app'] and age<=self.seconds
+                         and (candidate['kind']=='activation' or age<=freshness) and not ambiguous)
+        if trustworthy:chosen=history;source='capture-history';reason='last-activation-at-or-before-capture' if candidate['kind']=='activation' else 'poll-within-one-second' if freshness==1 else 'recent-observer-sample'
         elif creation_app:chosen=creation_app;source='creation-event';reason='ambiguous-regular-app-filename-second' if ambiguous else 'history-missing-or-stale'
         else:chosen='';source='ocr';reason='history-unusable-and-creation-unavailable'
         trace.update(history_app=history,creation_app=creation_app,chosen_app=chosen,chosen_source=source,reason=reason,history_age_seconds=age,history_kind=candidate['kind'] if candidate else None,filename_second_ambiguous=ambiguous)
@@ -53,7 +56,8 @@ class AppHistory:
     def start(self,helper):
         self.process=subprocess.Popen([helper,'apps'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL);os.set_blocking(self.process.stdout.fileno(),False);return self.process.stdout.fileno()
     def drain(self):
-        if not self.process:return
+        if not self.process:return False
+        woke=False
         while True:
             try:chunk=os.read(self.process.stdout.fileno(),65536)
             except BlockingIOError:break
@@ -62,9 +66,16 @@ class AppHistory:
             while b'\n' in self.buffer:
                 line,self.buffer=self.buffer.split(b'\n',1)
                 try:
-                    value=json.loads(line);timestamp=value.pop('timestamp',None);app=value.pop('app',None);value.setdefault('activation_policy','excluded');self.add(timestamp,app,**value)
+                    value=json.loads(line);timestamp=value.pop('timestamp',None);app=value.pop('app',None);value.setdefault('activation_policy','excluded')
+                    if value.get('kind')=='wake':
+                        self.samples.clear()
+                        self.poll_ticks.clear()
+                        value['kind']='poll'
+                        woke=True
+                    self.add(timestamp,app,**value)
                 except (ValueError,AttributeError,TypeError):pass
             if len(self.buffer)>65536:self.buffer=b''
+        return woke
     def latest(self):return self.samples[-1]['app'] if self.samples else ''
     def close(self):
         if not self.process:return

@@ -43,5 +43,63 @@ import AppKit
         lifecycle.endExport(standalone)
         check(lifecycle.quitDecision == .allow, "cancelled or completed save clears guard")
         print("PASS: 13 lifecycle checks including dismissal before the delegate, draft restoration, undo history and overlapping exports")
+        try checkCommandNavigation()
+    }
+
+    @MainActor private static func checkCommandNavigation() throws {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        guard let screen = NSScreen.main else { throw BridgeError(message: "No test display is available.") }
+        let root = NSMenu()
+        root.addItem(.separator())
+        let recording = NSMenuItem(title: "Recording", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        submenu.addItem(NSMenuItem(title: "Record Screen", action: nil, keyEquivalent: ""))
+        root.addItem(recording)
+        recording.submenu = submenu
+        var closed = false
+        let panel = StatusCommandsPanel(menu: root) { closed = true }
+        panel.show(below: CGRect(x: screen.frame.midX, y: screen.visibleFrame.maxY, width: 24, height: 16))
+        defer { panel.dismiss() }
+        guard let scroller = panel.contentView?.subviews.first as? NSScrollView,
+              let table = scroller.documentView as? NSTableView else {
+            throw BridgeError(message: "No command table is available.")
+        }
+        func key(_ code: UInt16) {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                         windowNumber: panel.windowNumber, context: nil, characters: "",
+                                         charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+            panel.sendEvent(event)
+        }
+        // Hover highlights the command under the pointer, like a native menu, and skips separators.
+        func move(_ type: NSEvent.EventType, row: Int) {
+            let rect = table.rect(ofRow: row)
+            let point = table.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
+            let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: 0,
+                                           windowNumber: panel.windowNumber, context: nil, eventNumber: 0,
+                                           clickCount: 0, pressure: 0)!
+            switch type {
+            case .mouseMoved: table.mouseMoved(with: event)
+            default: table.mouseExited(with: event)
+            }
+        }
+        precondition(table is HoverTableView, "hover-aware table")
+        move(.mouseMoved, row: 1)
+        precondition(table.selectedRow == 1, "hover selects the command under the pointer")
+        let highlighted = table.rowView(atRow: 1, makeIfNecessary: true)
+        precondition(highlighted?.isSelected == true && highlighted?.isEmphasized == true, "emphasized menu highlight")
+        move(.mouseMoved, row: 0)
+        precondition(table.selectedRow == -1, "hovering a separator clears the highlight")
+        move(.mouseMoved, row: 1)
+        move(.mouseExited, row: 1)
+        precondition(table.selectedRow == -1, "leaving the menu clears the highlight")
+        table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        key(124)
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        key(123)
+        precondition(table.selectedRow == 1)
+        key(53)
+        precondition(closed)
+        print("PASS: status menu hover highlights commands and skips separators, submenu navigation restores selection, Escape closes the session")
     }
 }

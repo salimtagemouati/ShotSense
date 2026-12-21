@@ -12,7 +12,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / 'build'
 APP = BUILD / 'ShotSense.app'
-BUNDLE_ID = 'local.shotsense.library.staging'
+PREVIEW = '--preview' in sys.argv
+BUNDLE_ID = 'local.shotsense.source.preview' if PREVIEW else 'local.shotsense.library.staging'
 TEAM_ID = '497VKRWC9S'
 SIGNING_IDENTITY = '15A5630018D8A972C56B607DD8D195423AA88159'
 LSREGISTER = Path('/System/Library/Frameworks/CoreServices.framework/Frameworks/'
@@ -34,7 +35,8 @@ def build_bundle(directory):
     info = {
         'CFBundleIdentifier': BUNDLE_ID, 'CFBundleName': 'ShotSense',
         'CFBundleExecutable': binary.name, 'CFBundlePackageType': 'APPL',
-        'CFBundleShortVersionString': '0.6.2', 'CFBundleVersion': '18',
+        'CFBundleShortVersionString': '0.6.10', 'CFBundleVersion': '32',
+        'CFBundleURLTypes': [{'CFBundleURLName': 'ShotSense automation', 'CFBundleURLSchemes': ['shotsense']}],
         'LSMinimumSystemVersion': '27.0', 'NSHighResolutionCapable': True,
         'NSMicrophoneUsageDescription': 'ShotSense includes microphone audio when you enable it for a screen recording.',
         'ShotSensePython': sys.executable,
@@ -61,6 +63,10 @@ def build_bundle(directory):
     sources = sorted((ROOT / 'native/App').glob('*.swift'))
     subprocess.run(['xcrun', 'swiftc', '-swift-version', '5', '-O', '-parse-as-library',
                     '-target', 'arm64-apple-macos27.0', *sources, '-o', binary], check=True)
+    if PREVIEW:
+        subprocess.run(['codesign', '--force', '--sign', '-', app], check=True)
+        subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True)
+        return app
     subprocess.run(['/usr/bin/codesign', '--force', '--sign', SIGNING_IDENTITY, app], check=True)
     requirement = (f'identifier "{BUNDLE_ID}" and anchor apple generic '
                    f'and certificate leaf[subject.OU] = "{TEAM_ID}"')
@@ -79,16 +85,18 @@ def publish(candidate):
             raise OSError(error, os.strerror(error), APP)
     else:
         candidate.rename(APP)
-    subprocess.run([LSREGISTER, '-f', APP], check=True)
+    if not PREVIEW:
+        subprocess.run([LSREGISTER, '-f', APP], check=True)
 
 
 def main():
     BUILD.mkdir(exist_ok=True)
-    identities = subprocess.check_output(
-        ['/usr/bin/security', 'find-identity', '-v', '-p', 'codesigning'], text=True)
-    if SIGNING_IDENTITY not in identities.split():
-        raise SystemExit('The configured Apple Development identity is unavailable. '
-                         'Check security find-identity -v -p codesigning.')
+    if not PREVIEW:
+        identities = subprocess.check_output(
+            ['/usr/bin/security', 'find-identity', '-v', '-p', 'codesigning'], text=True)
+        if SIGNING_IDENTITY not in identities.split():
+            raise SystemExit('The configured Apple Development identity is unavailable. '
+                             'Check security find-identity -v -p codesigning.')
     with tempfile.TemporaryDirectory(dir=BUILD, prefix='.staging-') as directory:
         candidate = build_bundle(Path(directory))
         if not (BUILD / 'capture-demo').exists():

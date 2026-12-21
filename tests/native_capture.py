@@ -1,5 +1,6 @@
 """Run the real capture publisher against the unmodified watcher in a disposable library."""
 from pathlib import Path
+import argparse
 import hashlib
 import json
 import plistlib
@@ -25,11 +26,14 @@ def provenance(path):
     assert get(bytes(path), attr, data, size, 0, 0) == size
     return plistlib.loads(data.raw)
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--helper', type=Path, default=root/'native/screenshot-helper')
+helper = parser.parse_args().helper.resolve(strict=True)
+
 with tempfile.TemporaryDirectory(prefix='shotsense-capture-contract-') as temp:
     work = Path(temp)
     folder = work/'Screenshots'
     folder.mkdir()
-    helper = root/'native/screenshot-helper'
     config = work/'config.json'
     config.write_text(json.dumps(dict(folder=str(folder), state_dir=str(work/'state'),
         helper=str(helper), foundation_models=False, tags=True, ocr_timeout=150, grace_seconds=5)))
