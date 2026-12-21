@@ -8,7 +8,8 @@ Use Apple Silicon, macOS 27, full Xcode and Python 3.13. From the repository roo
 
 ```sh
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
-python3 scripts/build.py
+swiftc -O -parse-as-library native/Helper.swift -o native/screenshot-helper
+codesign --force --sign - native/screenshot-helper
 python3 scripts/build_app.py
 ./screenshots --help
 ```
@@ -27,7 +28,7 @@ Capture a region or window, annotate a copy and look up screenshots by recognize
 
 ## Tests
 
-After building the helper, run `python3 -m unittest discover -s tests`. CI compiles the Python sources and runs these tests. Interactive Swift capture harnesses require a desktop and capture permission, so they run separately.
+After building the helper, run `python3 -m unittest discover -s tests`. CI compiles the Python sources and runs the suites independent of the macOS 27 helper. Core, follow-up and macOS 27 fixture tests run locally. Interactive Swift capture harnesses require a desktop and capture permission, so they run separately.
 
 ## Results
 

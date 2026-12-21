@@ -12,6 +12,9 @@ jobs:
           python-version: '3.13'
       - run: python3 -m compileall -q screenshot_manager scripts tests
       - run: python3 -m py_compile screenshots
-      - run: swiftc -O -parse-as-library native/Helper.swift -o native/screenshot-helper
-      - run: codesign --force --sign - native/screenshot-helper
-      - run: python3 -m unittest discover -s tests
+      - name: Run Python suites independent of the macOS 27 helper
+        env:
+          PYTHONPATH: tests
+        run: >-
+          python3 -m unittest test_audit test_deployment test_evolution
+          test_history_trace test_product test_update_transaction
