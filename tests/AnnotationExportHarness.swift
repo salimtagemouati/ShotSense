@@ -21,6 +21,13 @@ import QuartzCore
             var document = AnnotationDocument(imageSize: CGSize(width: width, height: height))
             document.add(AnnotationMark(tool: .redact, start: .zero, end: CGPoint(x: 160, y: 160)))
             for _ in 0..<3 {
+                let began = CACurrentMediaTime()
+                let flat = try AnnotationRenderer.render(image: image, state: document.state)
+                let elapsed = (CACurrentMediaTime() - began) * 1000
+                print("\(width)x\(height) render_ms=\(elapsed)")
+                withExtendedLifetime(flat) {}
+            }
+            for _ in 0..<3 {
                 let start = CACurrentMediaTime()
                 #if BASELINE_EXPORT
                 let result = try AnnotationEditorModel.flattened(source, state: document.state)

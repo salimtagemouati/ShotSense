@@ -2,7 +2,7 @@ import Carbon
 import SwiftUI
 
 enum CaptureShortcutAction: String, CaseIterable {
-    case area, fullscreen, window, areaCopy, previousArea, scrolling, recordArea, recordScreen, recordGIF
+    case area, fullscreen, window, areaCopy, previousArea, scrolling, recordArea, recordScreen, recordGIF, captureText
 
     var title: String {
         switch self {
@@ -15,6 +15,7 @@ enum CaptureShortcutAction: String, CaseIterable {
         case .recordArea: return "Record Area"
         case .recordScreen: return "Record Screen"
         case .recordGIF: return "Record Area as GIF"
+        case .captureText: return "Capture Text"
         }
     }
 
@@ -29,6 +30,7 @@ enum CaptureShortcutAction: String, CaseIterable {
         case .recordArea: return 7
         case .recordScreen: return 8
         case .recordGIF: return 9
+        case .captureText: return 10
         }
     }
 }

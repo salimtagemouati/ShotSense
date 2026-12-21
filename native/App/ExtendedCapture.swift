@@ -21,7 +21,7 @@ struct ScreenCaptureSource {
         return screen
     }
 
-    static func resolve(_ selection: NativeSelection) async throws -> Self {
+    static func resolve(_ selection: NativeSelection, excluding dismissedPanels: Set<CGWindowID> = []) async throws -> Self {
         let screen = try screen(for: selection)
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == selection.displayID }),
@@ -31,7 +31,7 @@ struct ScreenCaptureSource {
         let panelIDs = Set(NSApp.windows.compactMap { window -> CGWindowID? in
             guard window is NSPanel, window.windowNumber > 0 else { return nil }
             return CGWindowID(window.windowNumber)
-        })
+        }).union(dismissedPanels)
         let filter: SCContentFilter
         let bounds = CGRect(origin: .zero, size: display.frame.size)
         let area: CGRect
@@ -89,8 +89,9 @@ struct ScreenCaptureSource {
 
 @MainActor
 final class CaptureControls: NSObject {
-    enum Decision { case ongoing, finish, cancel }
+    enum Decision: Sendable { case ongoing, finish, cancel }
     private(set) var decision: Decision = .ongoing
+    var onDecision: ((Decision) -> Void)?
     let primary: NSButton
     let status = NSTextField(labelWithString: "")
     private let detail = NSTextField(labelWithString: "")
@@ -99,11 +100,15 @@ final class CaptureControls: NSObject {
     private let stack: NSStackView
     var onOption: (() -> Void)?
     let option: NSButton
+    var onSecondary: (() -> Void)?
+    /// An optional extra action beside the option button, such as Restart.
+    let secondary: NSButton
 
-    init(title: String, primaryTitle: String, optionTitle: String? = nil, showsPreview: Bool = false,
-         settings: [NSView] = []) {
+    init(title: String, primaryTitle: String, optionTitle: String? = nil, secondaryTitle: String? = nil,
+         showsPreview: Bool = false, settings: [NSView] = []) {
         primary = NSButton(title: primaryTitle, target: nil, action: nil)
         option = NSButton(title: optionTitle ?? "", target: nil, action: nil)
+        secondary = NSButton(title: secondaryTitle ?? "", target: nil, action: nil)
         panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 288, height: 120),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         stack = NSStackView()
@@ -143,9 +148,12 @@ final class CaptureControls: NSObject {
         primary.bezelColor = .controlAccentColor
         option.target = self
         option.action = #selector(toggleOption)
+        secondary.target = self
+        secondary.action = #selector(secondaryAction)
         let buttons = NSStackView()
         buttons.distribution = .gravityAreas
         buttons.addView(cancel, in: .leading)
+        if secondaryTitle != nil { buttons.addView(secondary, in: .center) }
         if optionTitle != nil { buttons.addView(option, in: .center) }
         buttons.addView(primary, in: .trailing)
 
@@ -193,14 +201,22 @@ final class CaptureControls: NSObject {
     }
 
     func update(status: String, detail: String, image: CGImage? = nil) {
-        self.status.stringValue = status
-        self.detail.stringValue = detail
+        if self.status.stringValue != status { self.status.stringValue = status }
+        if self.detail.stringValue != detail { self.detail.stringValue = detail }
         if let image { preview.image = NSImage(cgImage: image, size: .zero) }
     }
 
     func close() { panel.orderOut(nil); panel.close() }
     func reset() { decision = .ongoing }
-    @objc private func cancelled() { decision = .cancel }
-    @objc private func finished() { decision = .finish }
+    @objc private func cancelled() {
+        decision = .cancel
+        onDecision?(.cancel)
+    }
+    @objc private func finished() {
+        guard decision == .ongoing else { return }
+        decision = .finish
+        onDecision?(.finish)
+    }
     @objc private func toggleOption() { onOption?() }
+    @objc private func secondaryAction() { onSecondary?() }
 }

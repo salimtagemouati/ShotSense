@@ -10,35 +10,102 @@ func emit(_ value: [String: Any]) throws {
     let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
     print(String(decoding: data, as: UTF8.self))
 }
-func streamApps() {
-    _ = NSApplication.shared
-    NSApplication.shared.setActivationPolicy(.prohibited)
-    let activity=ProcessInfo.processInfo.beginActivity(options:[.userInitiatedAllowingIdleSystemSleep,.latencyCritical],reason:"Screenshot capture app attribution")
-    var previous:Double?=nil
-    func sample(_ kind:String, _ activated:NSRunningApplication?=nil) {
-        let observed=activated ?? NSWorkspace.shared.frontmostApplication
-        let app=observed?.activationPolicy == .regular ? observed : nil
-        let now=Date().timeIntervalSince1970
-        var value:[String:Any]=["timestamp":now,"monotonic":ProcessInfo.processInfo.systemUptime,"kind":kind,"app":app?.localizedName ?? "","bundle":app?.bundleIdentifier ?? "","pid":app?.processIdentifier ?? 0,"main_thread":Thread.isMainThread,"timezone":TimeZone.current.identifier,"utc_offset":TimeZone.current.secondsFromGMT(),"clock":"unix-wall","activation_policy":app == nil ? "excluded" : "regular"]
-        if kind=="poll" { if let last=previous { value["poll_gap"]=now-last };previous=now }
+@MainActor private final class ApplicationHistoryObserver {
+    private let interval: TimeInterval = 20
+    private var previous: Double?
+
+    func run() {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let center = NSWorkspace.shared.notificationCenter
+        let activation = center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { self.sample("activation", app) }
+        }
+        let wake = center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [self] _ in
+            MainActor.assumeIsolated { self.sample("wake") }
+        }
+        sample("poll")
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [self] _ in
+            MainActor.assumeIsolated { self.sample("poll") }
+        }
+        timer.tolerance = 3
+        RunLoop.main.run()
+        timer.invalidate()
+        center.removeObserver(activation)
+        center.removeObserver(wake)
+    }
+
+    private func sample(_ kind: String, _ activated: NSRunningApplication? = nil) {
+        let observed = activated ?? NSWorkspace.shared.frontmostApplication
+        let app = observed?.activationPolicy == .regular ? observed : nil
+        let now = Date().timeIntervalSince1970
+        var value: [String: Any] = [
+            "timestamp": now, "monotonic": ProcessInfo.processInfo.systemUptime, "kind": kind, "cadence": interval,
+            "app": app?.localizedName ?? "", "bundle": app?.bundleIdentifier ?? "", "pid": app?.processIdentifier ?? 0,
+            "main_thread": Thread.isMainThread, "timezone": TimeZone.current.identifier,
+            "utc_offset": TimeZone.current.secondsFromGMT(), "clock": "unix-wall",
+            "activation_policy": app == nil ? "excluded" : "regular",
+        ]
+        if kind == "poll" {
+            if let previous { value["poll_gap"] = now - previous }
+            previous = now
+        }
         try? emit(value)
         fflush(stdout)
     }
-    let center=NSWorkspace.shared.notificationCenter
-    let token=center.addObserver(forName:NSWorkspace.didActivateApplicationNotification,object:nil,queue:.main) { note in
-        sample("activation",note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
-    }
-    sample("poll")
-    let timer=Timer.scheduledTimer(withTimeInterval:1,repeats:true) { _ in sample("poll") }
-    RunLoop.main.run()
-    timer.invalidate()
-    center.removeObserver(token)
-    ProcessInfo.processInfo.endActivity(activity)
 }
+
+private let maximumSourcePixels = 40_000_000
+private let maximumSourceDimension = 32_768
+private let maximumOCRCanvasSide = 8192
+
+private func uniformPixels(_ image: CGImage) -> Bool {
+    let bitmap = NSBitmapImageRep(cgImage: image)
+    guard let pixels = bitmap.bitmapData, bitmap.bitsPerSample == 8, !bitmap.isPlanar else { return false }
+    let channels = bitmap.samplesPerPixel
+    var lows = [UInt8](repeating: 255, count: channels)
+    var highs = [UInt8](repeating: 0, count: channels)
+    @inline(__always) func differs(_ offset: Int) -> Bool {
+        for channel in 0..<channels {
+            let value = pixels[offset + channel]
+            lows[channel] = min(lows[channel], value)
+            highs[channel] = max(highs[channel], value)
+            if Int(highs[channel]) - Int(lows[channel]) > 1 { return true }
+        }
+        return false
+    }
+    // A sparse probe can prove nonuniformity. Only an exact scan can prove uniformity.
+    for y in stride(from: 0, to: bitmap.pixelsHigh, by: 17) {
+        for x in stride(from: 0, to: bitmap.pixelsWide, by: 19) {
+            if differs(y * bitmap.bytesPerRow + x * channels) { return false }
+        }
+    }
+    for y in 0..<bitmap.pixelsHigh {
+        for x in 0..<bitmap.pixelsWide {
+            if differs(y * bitmap.bytesPerRow + x * channels) { return false }
+        }
+    }
+    return true
+}
+
+private func sourceInfo(_ url: URL) throws -> (CGImageSource, Int, Int) {
+    let options = [kCGImageSourceShouldCache: false] as CFDictionary
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+          CGImageSourceGetStatus(source) == .statusComplete,
+          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+          let width = properties[kCGImagePropertyPixelWidth] as? Int, let height = properties[kCGImagePropertyPixelHeight] as? Int,
+          width > 0, height > 0 else { throw NSError(domain: "IncompleteImage", code: 1) }
+    return (source, width, height)
+}
+
+private func supportedDimensions(_ width: Int, _ height: Int) -> Bool {
+    width <= maximumSourceDimension && height <= maximumSourceDimension && width <= maximumSourcePixels / height
+}
+
 @main struct Helper {
-    static func main() {
+    @MainActor static func main() {
         // AppKit notifications and cache invalidations require the main run loop.
-        if CommandLine.arguments.dropFirst().first == "apps" { streamApps();return }
+        if CommandLine.arguments.dropFirst().first == "apps" { ApplicationHistoryObserver().run();return }
         if CommandLine.arguments.dropFirst().first == "frontmost" {
             // NSWorkspace observations require AppKit's main-thread context.
             _ = NSApplication.shared; NSApplication.shared.setActivationPolicy(.prohibited)
@@ -61,8 +128,6 @@ func streamApps() {
         let args = CommandLine.arguments
         guard args.count > 1 else { throw NSError(domain: "Arguments", code: 1) }
         switch args[1] {
-        case "apps":
-            streamApps()
         case "frontmost":
             let observed = NSWorkspace.shared.frontmostApplication
             let app = observed?.activationPolicy == .regular ? observed : nil
@@ -70,7 +135,9 @@ func streamApps() {
         case "capabilities":
             try emit(["model": String(describing: SystemLanguageModel.default.availability), "variant": SystemLanguageModel.default.variant.displayName])
         case "render":
-            let input = try JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as! [String:Any]
+            guard let input = try JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile()) as? [String:Any] else {
+                throw NSError(domain: "Input", code: 3)
+            }
             let text = input["text"] as? String ?? ""
             let width=input["width"] as? Int ?? 1200,height=input["height"] as? Int ?? 600
             let fontSize=input["font_size"] as? Int ?? 30
@@ -90,11 +157,12 @@ func streamApps() {
             try emit(["ok":true])
         case "ocr":
             let url=URL(fileURLWithPath:args[2]); let start=ProcessInfo.processInfo.systemUptime
-            guard let source=CGImageSourceCreateWithURL(url as CFURL,nil), CGImageSourceGetStatus(source) == .statusComplete,
-                  let properties=CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [CFString:Any],
-                  let width=properties[kCGImagePropertyPixelWidth] as? Int,let height=properties[kCGImagePropertyPixelHeight] as? Int
-            else { throw NSError(domain:"IncompleteImage",code:1) }
-            let longSide=args.count>3 ? Int(args[3]) ?? 0 : 0
+            let (source, width, height) = try sourceInfo(url)
+            let longSide = args.count > 3 ? Int(args[3]) ?? 0 : 0
+            guard supportedDimensions(width, height), (0...maximumOCRCanvasSide).contains(longSide) else {
+                try emit(["error": "image-too-large"])
+                return
+            }
             let image:CGImage?
             if longSide>0 && max(width,height)>longSide {
                 image=CGImageSourceCreateThumbnailAtIndex(source,0,[kCGImageSourceCreateThumbnailFromImageAlways:true,kCGImageSourceCreateThumbnailWithTransform:true,kCGImageSourceThumbnailMaxPixelSize:longSide,kCGImageSourceShouldCacheImmediately:true] as CFDictionary)
@@ -123,19 +191,8 @@ func streamApps() {
             // Inspect every decoded pixel, including alpha, to avoid discarding tiny
             // details through a thumbnail-based blank-image heuristic.
             let configuredAt=ProcessInfo.processInfo.systemUptime
-            let bitmap=NSBitmapImageRep(cgImage:image)
-            var uniform=false
-            if let pixels=bitmap.bitmapData, bitmap.bitsPerSample==8, !bitmap.isPlanar {
-                let channels=bitmap.samplesPerPixel
-                var low=[UInt8](repeating:255,count:channels), high=[UInt8](repeating:0,count:channels)
-                for y in 0..<bitmap.pixelsHigh {
-                    for x in 0..<bitmap.pixelsWide {
-                        let offset=y*bitmap.bytesPerRow+x*channels
-                        for c in 0..<channels { low[c]=min(low[c],pixels[offset+c]);high[c]=max(high[c],pixels[offset+c]) }
-                    }
-                }
-                uniform=zip(low,high).allSatisfy { Int($0.1)-Int($0.0)<=1 }
-            }
+            let uniform = uniformPixels(image)
+            let uniformityEnd = ProcessInfo.processInfo.systemUptime
             var devices:[String:String]=[:]
             if profile=="cpu" || profile=="gpu" {
                 let available=try request.supportedComputeStageDevices
@@ -148,7 +205,11 @@ func streamApps() {
                 devices["main"]=String(describing:request.computeDevice(for:.main))
             }
             let inferenceStart=ProcessInfo.processInfo.systemUptime
-            try VNImageRequestHandler(cgImage:image).perform([request])
+            // Vision rejects rasters with a one- or two-pixel axis. They still have
+            // a verified revision and meaningful blank/nonuniform evidence.
+            if min(image.width, image.height) >= 3 {
+                try VNImageRequestHandler(cgImage:image).perform([request])
+            }
             let inferredAt=ProcessInfo.processInfo.systemUptime
             // Group by glyph height, not a fixed fraction of the canvas. The old
             // pairwise tolerance was non-transitive and shuffled dense text lines.
@@ -171,7 +232,7 @@ func streamApps() {
                 let box = observation.boundingBox
                 return ["text": candidate.string, "confidence": candidate.confidence, "box": [box.minX, box.minY, box.width, box.height]]
             }
-            try emit(["timing_seconds":["decode":decodedAt-start,"vision_setup":configuredAt-decodedAt,"pixel_scan_and_device_setup":inferenceStart-configuredAt,"vision_perform":inferredAt-inferenceStart,"result_extraction":ProcessInfo.processInfo.systemUptime-inferredAt],"blocks":blocks,"text":lines.joined(separator:"\n"),"uniform":uniform,"seconds":ProcessInfo.processInfo.systemUptime-start,"width":width,"height":height,"ocr_width":image.width,"ocr_height":image.height,"profile":profile,"devices":devices,"revision":request.revision])
+            try emit(["timing_seconds":["decode":decodedAt-start,"vision_setup":configuredAt-decodedAt,"uniformity":uniformityEnd-configuredAt,"pixel_scan_and_device_setup":inferenceStart-configuredAt,"vision_perform":inferredAt-inferenceStart,"result_extraction":ProcessInfo.processInfo.systemUptime-inferredAt],"blocks":blocks,"text":lines.joined(separator:"\n"),"uniform":uniform,"seconds":ProcessInfo.processInfo.systemUptime-start,"width":width,"height":height,"ocr_width":image.width,"ocr_height":image.height,"profile":profile,"devices":devices,"revision":request.revision])
         case "devices":
             let request=VNRecognizeTextRequest();request.recognitionLevel = .accurate;request.recognitionLanguages=["en-US","fr-FR"];request.automaticallyDetectsLanguage=false
             let devices=try request.supportedComputeStageDevices
@@ -187,6 +248,12 @@ func streamApps() {
             ]),dependencies:[])
             let start=ProcessInfo.processInfo.systemUptime; let label:GeneratedContent
             if args[1] == "image" {
+                let url = URL(fileURLWithPath: args[2])
+                let (_, width, height) = try sourceInfo(url)
+                guard supportedDimensions(width, height) else {
+                    try emit(["error": "image-too-large"])
+                    return
+                }
                 label=try await session.respond(schema:schema,options:GenerationOptions(temperature:0,maximumResponseTokens:150)) {
                     "Describe this screenshot with a short general subject label. Redacted OCR context: \(input)"
                     Attachment<ImageAttachmentContent>(imageURL:URL(fileURLWithPath:args[2]))
@@ -199,7 +266,9 @@ func streamApps() {
             var url=URL(fileURLWithPath:args[2])
             let before=try url.resourceValues(forKeys:[.tagNamesKey]).tagNames ?? []
             if args.count==3 { try emit(["tags":before]); return }
-            let input=try JSONSerialization.jsonObject(with:FileHandle.standardInput.readDataToEndOfFile()) as! [String:Any]
+            guard let input=try JSONSerialization.jsonObject(with:FileHandle.standardInput.readDataToEndOfFile()) as? [String:Any] else {
+                throw NSError(domain:"Input",code:3)
+            }
             let add=input["add"] as? [String] ?? [], remove=input["remove"] as? [String] ?? []
             var values=URLResourceValues(); values.tagNames=Array(Set(before.filter{!remove.contains($0)}+add)).sorted()
             try url.setResourceValues(values); url.removeAllCachedResourceValues()

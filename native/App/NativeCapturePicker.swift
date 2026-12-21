@@ -21,10 +21,18 @@ enum NativeSelection {
 
 private final class SelectorPanel: NSPanel {
     override var canBecomeKey: Bool { true }
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53, let selector = contentView as? CaptureSelectionView {
+            selector.cancelOperation(nil)
+        } else {
+            super.sendEvent(event)
+        }
+    }
 }
 
 @MainActor
 final class NativeCapturePicker {
+    private(set) var action = CaptureWorkflowAction.screenshot
     private var panels = [NSPanel]()
     private(set) var dismissedWindowIDs = Set<CGWindowID>()
     private var selection: CheckedContinuation<NativeSelection, Error>?
@@ -99,9 +107,12 @@ final class NativeCapturePicker {
         }
     }
 
-    func select(_ mode: NativeCaptureMode, confirmation: String? = nil, allowWindowSwitch: Bool = false) async throws -> NativeSelection {
+    func select(_ mode: NativeCaptureMode, confirmation: String? = nil, allowWindowSwitch: Bool = false,
+                allInOne: Bool = false, frozen: [CGDirectDisplayID: FrozenDisplayFrame] = [:],
+                restored: PreviousCaptureArea? = nil) async throws -> NativeSelection {
         try Task.checkCancellation()
         return try await withCheckedThrowingContinuation { continuation in
+            action = .screenshot
             selection = continuation
             watchDisplays()
             let primary = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
@@ -110,7 +121,8 @@ final class NativeCapturePicker {
                 let p = panel(screen.frame)
                 p.title = mode == .area ? "Select an area" : "Select a window"
                 let v = CaptureSelectionView(frame: NSRect(origin: .zero, size: screen.frame.size), displayID: id,
-                                             mode: mode, confirmation: confirmation)
+                                             mode: mode, confirmation: confirmation, allInOne: allInOne, frozen: frozen[id])
+                v.setAction = { [weak self] action in self?.action = action }
                 v.complete = { [weak self] in self?.finish(.success($0)) }
                 v.cancel = { [weak self] in self?.cancel() }
                 if allowWindowSwitch {
@@ -125,10 +137,17 @@ final class NativeCapturePicker {
                 p.orderFrontRegardless()
                 if screen == primary { p.makeKey(); p.makeFirstResponder(v) }
                 v.updatePointer(p.mouseLocationOutsideOfEventStream)
+                if let restored, restored.displayID == id,
+                   let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
+                   restored.matches(displayID: id, uuid: UUID(uuidString: CFUUIDCreateString(nil,uuid) as String),
+                                    frame: CGDisplayBounds(id), scale: screen.backingScaleFactor, rotation: CGDisplayRotation(id)) {
+                    v.restore(restored.rect)
+                }
             }
             if panels.isEmpty {
                 finish(.failure(BridgeError(message: "No display is available.")))
-            } else if (mode == .area || allowWindowSwitch) && CGPreflightScreenCaptureAccess() {
+            } else if frozen.isEmpty && (mode == .area || allowWindowSwitch) && CGPreflightScreenCaptureAccess()
+                        && (UserDefaults.standard.object(forKey: CapturePreferences.magnifierKey) as? Bool ?? true) {
                 startLens()
             }
         }
@@ -197,14 +216,22 @@ final class CaptureSelectionView: NSView {
     private var hover = false
     private var confirmedArea: CGRect?
     private var moveBase: CGRect?
-    private var magnifier: CaptureMagnifier.Sample?
+    private(set) var magnifier: CaptureMagnifier.Sample?
     private var magnifiedPoint: CGPoint?
-    var wantsMagnifier: Bool { mode == .area && confirmedArea == nil && hover }
+    var wantsMagnifier: Bool { showsMagnifier && mode == .area && confirmedArea == nil && hover }
+    private let showsMagnifier = UserDefaults.standard.object(forKey: CapturePreferences.magnifierKey) as? Bool ?? true
+    private let showsCrosshair = UserDefaults.standard.object(forKey: CapturePreferences.crosshairKey) as? Bool ?? true
+    var setAction: ((CaptureWorkflowAction) -> Void)?
+    private let frozen: FrozenDisplayFrame?
+    private var scale: CGFloat { frozen?.scale ?? window?.backingScaleFactor ?? 1 }
+    private var geometry: SelectionGeometry { SelectionGeometry(size: bounds.size, scale: scale) }
     private let confirmation: String?
-    private let reviewBar = NSVisualEffectView()
-    private let dimensions = NSTextField(labelWithString: "")
+    private let reviewBar: CaptureReviewBar?
 
-    init(frame: NSRect, displayID: CGDirectDisplayID, mode: NativeCaptureMode, confirmation: String?) {
+    init(frame: NSRect, displayID: CGDirectDisplayID, mode: NativeCaptureMode, confirmation: String?,
+         allInOne: Bool = false, frozen: FrozenDisplayFrame? = nil) {
+        self.frozen = frozen
+        reviewBar = confirmation.map { CaptureReviewBar(title: $0, allInOne: allInOne) }
         self.displayID = displayID
         self.mode = mode
         origin = nil
@@ -216,23 +243,17 @@ final class CaptureSelectionView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setMode(mode)
-        if let confirmation {
-            reviewBar.material = .popover
-            reviewBar.blendingMode = .behindWindow
-            reviewBar.state = .active
-            reviewBar.wantsLayer = true
-            reviewBar.layer?.cornerRadius = 10
-            reviewBar.layer?.masksToBounds = true
-            dimensions.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            dimensions.alignment = .center
-            dimensions.frame = NSRect(x: 8, y: 13, width: 102, height: 16)
-            let cancelButton = NSButton(title: "Cancel", target: self, action: #selector(cancelSelection))
-            cancelButton.frame = NSRect(x: 113, y: 7, width: 65, height: 28)
-            let useButton = NSButton(title: confirmation, target: self, action: #selector(acceptSelection))
-            useButton.frame = NSRect(x: 181, y: 7, width: 110, height: 28)
-            useButton.bezelColor = .controlAccentColor
-            for view in [dimensions, cancelButton, useButton] { reviewBar.addSubview(view) }
-            reviewBar.isHidden = true
+        if let reviewBar {
+            reviewBar.resizeArea = { [weak self] w,h,ratio,fromWidth in
+                guard let self, let rect = self.confirmedArea else { return }
+                self.restore(self.geometry.resize(rect,width: w,height: h,ratio: ratio,fromWidth: fromWidth))
+            }
+            reviewBar.accept = { [weak self] action in
+                guard let self, let area = self.confirmedArea else { return }
+                self.setAction?(action)
+                self.complete?(.area(self.displayID, area))
+            }
+            reviewBar.cancel = { [weak self] in self?.cancel?() }
             addSubview(reviewBar)
         }
     }
@@ -244,6 +265,14 @@ final class CaptureSelectionView: NSView {
         switch event.keyCode {
         case 53: cancelSelection()
         case 49 where switchMode != nil && origin == nil: switchMode?(mode == .area ? .window : .area)
+        case 123...126 where confirmedArea != nil:
+            if let area = confirmedArea {
+                let step: CGFloat = (event.modifierFlags.contains(.shift) ? 10 : 1) / scale
+                let delta: [UInt16: CGPoint] = [123: CGPoint(x: -step, y: 0), 124: CGPoint(x: step, y: 0),
+                                                125: CGPoint(x: 0, y: step), 126: CGPoint(x: 0, y: -step)]
+                if let d = delta[event.keyCode] { restore(geometry.place(area.offsetBy(dx: d.x, dy: d.y))) }
+            }
+        case 48 where confirmedArea != nil: window?.selectNextKeyView(nil)
         case 36 where confirmedArea != nil, 76 where confirmedArea != nil: acceptSelection()
         default: super.keyDown(with: event)
         }
@@ -251,7 +280,7 @@ final class CaptureSelectionView: NSView {
     func setMode(_ mode: NativeCaptureMode) {
         self.mode = mode
         confirmedArea = nil
-        reviewBar.isHidden = true
+        reviewBar?.isHidden = true
         target = nil
         let instruction = mode == .area ? "Drag to select an area." : "Click a window to capture."
         setAccessibilityLabel(instruction + " Escape cancels.")
@@ -263,7 +292,7 @@ final class CaptureSelectionView: NSView {
     }
     @objc private func cancelSelection() { cancel?() }
     @objc private func acceptSelection() {
-        if let confirmedArea { complete?(.area(displayID, confirmedArea)) }
+        reviewBar?.finish()
     }
     override func resetCursorRects() { addCursorRect(bounds, cursor: mode == .area ? .crosshair : .pointingHand) }
     override func updateTrackingAreas() {
@@ -292,6 +321,12 @@ final class CaptureSelectionView: NSView {
         hover = bounds.contains(p)
         cursorPoint = p
         if mode == .window { target = hover ? windowAt(p) : nil }
+        if let frozen, wantsMagnifier {
+            let region = MagnifierRegion(point: p, displaySize: bounds.size, scale: frozen.scale)
+            if let pixels = try? frozen.crop(region.source) {
+                setMagnifier(.init(image: pixels, focusPixel: region.focusPixel), sampledAt: p)
+            }
+        }
         needsDisplay = true
     }
     private func local(_ event: NSEvent) -> CGPoint { convert(event.locationInWindow, from: nil) }
@@ -320,7 +355,7 @@ final class CaptureSelectionView: NSView {
             origin = point
         }
         confirmedArea = nil
-        reviewBar.isHidden = true
+        reviewBar?.isHidden = true
         updatePointer(point)
     }
     override func mouseDragged(with event: NSEvent) { updatePointer(local(event)) }
@@ -328,7 +363,7 @@ final class CaptureSelectionView: NSView {
         updatePointer(local(event))
         if mode == .window, let target { complete?(.window(displayID, target.id)); return }
         if mode == .area, let rect = draftArea() {
-            if rect.width >= 1 && rect.height >= 1 {
+            if rect.width * scale >= 1 && rect.height * scale >= 1 {
                 if confirmation == nil { complete?(.area(displayID, rect)); return }
                 confirmedArea = rect
                 positionReviewBar(for: appKitRect(rect))
@@ -341,12 +376,11 @@ final class CaptureSelectionView: NSView {
     private func draftArea() -> CGRect? {
         guard let origin else { return nil }
         guard let base = moveBase else {
-            return NativeSelection.areaRect(from: origin, to: cursorPoint, in: bounds)
+            return geometry.drag(from: origin, to: cursorPoint, ratio: reviewBar?.ratio)
         }
         let x = max(bounds.minX, min(bounds.maxX - base.width, base.minX + cursorPoint.x - origin.x))
         let y = max(bounds.minY, min(bounds.maxY - base.height, base.minY + cursorPoint.y - origin.y))
-        return NativeSelection.areaRect(from: CGPoint(x: x, y: y), to: CGPoint(x: x+base.width, y: y+base.height),
-                                        in: bounds)
+        return geometry.place(CGRect(x: x, y: bounds.height-y-base.height, width: base.width, height: base.height))
     }
 
     func setMagnifier(_ sample: CaptureMagnifier.Sample?, sampledAt point: CGPoint) {
@@ -357,17 +391,24 @@ final class CaptureSelectionView: NSView {
     private func appKitRect(_ rect: CGRect) -> CGRect {
         CGRect(x: rect.minX, y: bounds.maxY-rect.maxY, width: rect.width, height: rect.height)
     }
+    func restore(_ area: CGRect) {
+        confirmedArea = area
+        positionReviewBar(for: appKitRect(area))
+        needsDisplay = true
+    }
     private func positionReviewBar(for rect: CGRect) {
-        let scale = window?.backingScaleFactor ?? 1
-        dimensions.stringValue = "\(Int(rect.width * scale)) × \(Int(rect.height * scale))"
-        let x = min(max(8, rect.midX - 150), max(8, bounds.maxX - 308))
-        let y = rect.minY >= 56 ? rect.minY - 50 : min(bounds.maxY - 50, rect.maxY + 8)
-        reviewBar.frame = CGRect(x: x, y: y, width: 300, height: 42)
-        reviewBar.isHidden = false
+        guard let reviewBar else { return }
+        let width = min(312, bounds.width), height = min(72, bounds.height)
+        let x = min(max(0, rect.midX-width/2), bounds.maxX-width)
+        let y = rect.minY >= height+6 ? rect.minY-height-6 : min(bounds.maxY-height,rect.maxY+6)
+        reviewBar.frame = CGRect(x: x, y: y, width: width, height: height)
+        reviewBar.show(width: Int((rect.width*scale).rounded()),height: Int((rect.height*scale).rounded()))
     }
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.setFill()
         bounds.fill(using: .copy)
+        let background = mode == .area ? frozen?.image : nil
+        if let background { NSGraphicsContext.current?.cgContext.draw(background, in: bounds) }
         NSColor.black.withAlphaComponent(0.32).setFill()
         bounds.fill()
         var hole = target?.rect ?? confirmedArea.map(appKitRect)
@@ -377,7 +418,14 @@ final class CaptureSelectionView: NSView {
         if let hole, !hole.isEmpty {
             // A fully transparent region passes pointer events through a borderless window.
             NSColor.black.withAlphaComponent(0.015).setFill()
-            hole.fill(using: .copy)
+            if let background, let context = NSGraphicsContext.current?.cgContext {
+                context.saveGState()
+                context.clip(to: hole)
+                context.draw(background, in: bounds)
+                context.restoreGState()
+            } else {
+                hole.fill(using: .copy)
+            }
             NSColor(calibratedRed: 0.35, green: 0.68, blue: 1, alpha: 1).setStroke()
             let outline = NSBezierPath(rect: hole.insetBy(dx: 1, dy: 1))
             outline.lineWidth = 2
@@ -393,11 +441,14 @@ final class CaptureSelectionView: NSView {
         }
         guard hover, confirmedArea == nil else { return }
         if mode == .area {
-            drawCrosshair()
+            if showsCrosshair { drawCrosshair() }
             if let magnifier, let point = magnifiedPoint, hypot(point.x - cursorPoint.x, point.y - cursorPoint.y) < 48 {
                 drawMagnifier(magnifier)
             }
         }
+        // Without the crosshair, the idle selector stays minimal: the pointer alone, with the
+        // pixel size appearing only once a region or window is targeted.
+        if mode == .area, !showsCrosshair, hole?.isEmpty ?? true { return }
         let title: String
         if let hole, !hole.isEmpty {
             let scale = window?.backingScaleFactor ?? 1

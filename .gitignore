@@ -1,10 +1,6 @@
 /build/
 /native/screenshot-helper
 /reports/*
-!/reports/AUDIT_REVIEW.md
-!/reports/OPEN_SOURCE_REFERENCE_AUDIT.md
-!/reports/PERFORMANCE_READINESS.md
-!/reports/STILL_CAPTURE_ANNOTATE_RESULTS.md
 **/__pycache__/
 *.py[cod]
 .DS_Store
@@ -30,4 +26,4 @@ config.json
 *.ips
 *.xcresult/
 /graphify-out/
-!/reports/FULLSCREEN_MENU.md
+!assets/library.png

@@ -6,6 +6,7 @@ from screenshot_manager.engine import DEFAULTS,Store,identity,sha256,exclusive_r
 from screenshot_manager.naming import filename,slugify,app_name,validate_template,evidence
 from screenshot_manager.cli import search
 from screenshot_manager import backfill
+from screenshot_manager.native import Native
 
 ROOT=Path(__file__).resolve().parents[1]
 class NativeStub:
@@ -34,7 +35,7 @@ class RebootFixtures(unittest.TestCase):
         return old
     def test_done_file_after_device_change_is_not_processed_twice_and_undo_works(self):
         original,row=self.capture();self.s.accept(row,self.s.analysis_job(dict(row)));jid=self.s.rename(self.s.row(row['id']));row=self.s.row(row['id']);target=Path(row['current_path']);digest=sha256(target);self.legacy_device(row)
-        self.s.close();self.s=Store(self.config,NativeStub());self.s.reconcile_intents();self.s.recover();self.s.scan();row=self.s.row(row['id'])
+        self.s.close();self.s=Store(self.config,NativeStub());self.s.recover();self.s.scan();row=self.s.row(row['id'])
         self.assertEqual(row['identity'],identity(target.stat()));self.assertEqual(row['state'],'done');self.assertEqual(self.s.db.execute('select count(*) from files').fetchone()[0],1)
         self.assertEqual(len(search(self.s,'الاجتماع')),1);self.assertEqual(sha256(target),digest);self.s.undo(jid);self.assertTrue(original.exists())
     def test_pending_capture_rebinds_and_can_finish(self):
@@ -49,9 +50,18 @@ class RebootFixtures(unittest.TestCase):
     def test_restart_recovers_interrupted_rename_after_device_change(self):
         original,row=self.capture();self.s.accept(row,self.s.analysis_job(dict(row)));row=self.s.row(row['id']);target=self.s.target_for(row)
         self.s.db.execute("insert into journal(file_id,direction,source,target,identity,hash,status,created_at) values(?,?,?,?,?,?,?,?)",(row['id'],'rename',str(original),str(target),row['identity'],row['hash'],'intent',time.time()))
-        exclusive_rename(original,target);self.legacy_device(row);self.s.reconcile_intents();self.s.recover();self.assertTrue(target.exists());self.assertEqual(self.s.row(row['id'])['state'],'done');self.assertEqual(self.s.db.execute('select status from journal').fetchone()[0],'applied')
+        exclusive_rename(original,target);self.legacy_device(row);self.s.recover();self.assertTrue(target.exists());self.assertEqual(self.s.row(row['id'])['state'],'done');self.assertEqual(self.s.db.execute('select status from journal').fetchone()[0],'applied')
     def test_replaced_path_is_not_mistaken_for_original(self):
-        original,row=self.capture();self.legacy_device(row);original.unlink();shutil.copyfile(self.sample,original);self.s.scan();self.assertEqual(self.s.db.execute('select count(*) from files').fetchone()[0],1);self.assertTrue(original.exists())
+        original, row = self.capture()
+        old_identity = self.legacy_device(row)
+        original.unlink()
+        shutil.copyfile(self.sample, original)
+        self.s.scan()
+        self.assertEqual(self.s.row(row['id'])['identity'], old_identity)
+        fresh = self.s.db.execute('SELECT * FROM files WHERE identity=?',(identity(original.stat()),)).fetchone()
+        self.assertNotEqual(fresh['id'],row['id'])
+        self.assertEqual(fresh['state'],'pending')
+        self.assertTrue(original.exists())
     def test_status_remains_available_when_folder_disappears(self):
         import contextlib,io,sys
         from screenshot_manager import cli
@@ -61,13 +71,11 @@ class RebootFixtures(unittest.TestCase):
     def correction_fixture(self):
         path,row=self.capture();text='ChatGPT File Edit View Window Help\nShotSense\nCodex v If the update is approved\nTailor CVs for Moroccan jobs\nOther sidebar\nMore body\nReview an application'
         self.s.accept(row,{'hash':sha256(path),'ocr':text,'app':'ChatGPT','category':'Career','slug':'codex-v-if-update-is','method':'rules'})
-        jid=self.s.rename(self.s.row(row['id']));self.s.db.execute('update journal set tag_before=?,tag_added=?,tags_done=1 where id=?',(json.dumps(['UserTag']),json.dumps(['ChatGPT','Career']),jid))
-        class Tags(NativeStub):
-            values={'UserTag','ChatGPT','Career'}
-            def call(self,mode,path,data=None,timeout=None):
-                if data:self.values=(self.values-set(data.get('remove',[])))|set(data.get('add',[]))
-                return {'tags':list(self.values)}
-        self.s.native=Tags();self.s.config['tags']=True;self.s.update(row['id'],event_app='ChatGPT');row=self.s.row(row['id'])
+        Native(self.config).call('tags',path,{'add':['UserTag']})
+        self.s.config['tags']=True
+        jid=self.s.rename(self.s.row(row['id']))
+        self.s.update(row['id'],event_app='ChatGPT')
+        row=self.s.row(row['id'])
         target=filename(row['capture_time'],'ChatGPT','shotsense',self.config['naming_template'],'Other',Path(row['current_path']).suffix)
         plan={'file_id':row['id'],'current_path':row['current_path'],'identity':row['identity'],'sha256':row['hash'],'source_journal':jid,'proposed_filename':target,'new_category':'Other'}
         spec=importlib.util.spec_from_file_location('correct_capture',ROOT/'scripts/correct_capture.py');module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
@@ -75,7 +83,7 @@ class RebootFixtures(unittest.TestCase):
     def test_approved_correction_is_journaled_and_preserves_user_tags(self):
         row,plan,module=self.correction_fixture();result=module.apply(self.s,plan);target=Path(result['path'])
         self.assertTrue(target.exists());self.assertEqual(sha256(target),plan['sha256']);self.assertEqual(self.s.row(row['id'])['category'],'Other')
-        self.assertEqual(self.s.native.values,{'UserTag','ChatGPT','Other'});self.assertEqual(self.s.db.execute("select count(*) from journal where status='applied'").fetchone()[0],2)
+        self.assertEqual(set(Native(self.config).call('tags',target)['tags']),{'UserTag','ChatGPT','Other'});self.assertEqual(self.s.db.execute("select count(*) from journal where status='applied'").fetchone()[0],2)
     def test_correction_dry_run_never_changes_metadata_or_files(self):
         row,plan,module=self.correction_fixture();self.s.config['dry_run']=True
         with self.assertRaises(ValueError):module.apply(self.s,plan)

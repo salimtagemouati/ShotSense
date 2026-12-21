@@ -1,6 +1,9 @@
 import AppKit
 import AVFoundation
+import CoreImage
+import CoreText
 import ImageIO
+import ScreenCaptureKit
 
 @main
 struct ExtendedCaptureHarness {
@@ -11,9 +14,15 @@ struct ExtendedCaptureHarness {
         app.setActivationPolicy(.accessory)
         Task { @MainActor in
             do {
+                if CommandLine.arguments.contains("--recognition-only") {
+                    try await checkRecognitionImport()
+                    exit(0)
+                }
                 try await checkSynthetic()
+                try await checkRecordingCancellation()
                 if live {
                     if CGPreflightScreenCaptureAccess() {
+                        try await checkLiveCaptureText()
                         try await checkLiveRecording()
                         try await checkLiveScrolling()
                     } else {
@@ -29,13 +38,188 @@ struct ExtendedCaptureHarness {
         app.run()
     }
 
+    @MainActor private static func checkRecordingCancellation() async throws {
+        guard let display = NSScreen.main?.shotDisplayID else {
+            throw BridgeError(message: "No test display is available.")
+        }
+        let recording = Task {
+            try await RecordingCapture.run(selection: .display(display), format: .video) { _ in
+                preconditionFailure("Cancelling before Start published a recording.")
+            }
+        }
+        defer { recording.cancel() }
+        var panel: NSWindow?
+        for _ in 0..<25 {
+            panel = NSApp.windows.first { $0.isVisible && $0.title == RecordingFormat.video.name }
+            if panel != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        func cancelButton(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton, button.title == "Cancel" { return button }
+            return view.subviews.lazy.compactMap { cancelButton(in: $0) }.first
+        }
+        guard let panel, let content = panel.contentView, let cancel = cancelButton(in: content) else {
+            throw BridgeError(message: "The recording Cancel button was unavailable.")
+        }
+        cancel.performClick(nil)
+        do {
+            try await recording.value
+            preconditionFailure("The recording task completed after cancellation.")
+        } catch is CancellationError {}
+        precondition(!panel.isVisible)
+        print("PASS: Cancel before recording starts dismisses the controls without accessing the display")
+    }
+
     private static func checkSynthetic() async throws {
         try await checkStitching()
+        try await checkCaptureText()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
         try await checkGIF(in: folder)
         print("PASS: scrolling overlap, pixel order, repeated and reverse frames, size limit, GIF frame count and delays")
+    }
+
+    private static func textFixture() -> (blank: CGImage, image: CGImage, lines: [String], payload: String) {
+        let canvas = CGRect(x: 0, y: 0, width: 980, height: 560)
+        let context = CGContext(data: nil, width: Int(canvas.width), height: Int(canvas.height),
+                                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(canvas)
+        let blank = context.makeImage()!
+        let lines = ["Quick Access sample", "Été à Montréal"]
+        let font = CTFontCreateWithName("Helvetica" as CFString, 54, nil)
+        for (index, text) in lines.enumerated() {
+            let line = CTLineCreateWithAttributedString(NSAttributedString(
+                string: text, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): font,
+                                           NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1)]
+            ))
+            context.textPosition = CGPoint(x: 46, y: 456 - index * 90)
+            CTLineDraw(line, context)
+        }
+        let payload = "Fixture QR: café / 1042"
+        let filter = CIFilter(name: "CIQRCodeGenerator")!
+        filter.setValue(Data(payload.utf8), forKey: "inputMessage")
+        let qr = filter.outputImage!.transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+        let symbol = CIContext().createCGImage(qr, from: qr.extent)!
+        context.interpolationQuality = .none
+        context.draw(symbol, in: CGRect(x: 46, y: 42, width: symbol.width, height: symbol.height))
+
+        return (blank, context.makeImage()!, lines, payload)
+    }
+
+    private static func checkRecognitionImport() async throws {
+        let fixture = textFixture()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("two-codes.png")
+        let context = CGContext(data: nil, width: fixture.image.width, height: fixture.image.height,
+                                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        context.draw(fixture.image, in: CGRect(x: 0, y: 0, width: fixture.image.width, height: fixture.image.height))
+        let link = "https://example.com/fixture"
+        let filter = CIFilter(name: "CIQRCodeGenerator")!
+        filter.setValue(Data(link.utf8), forKey: "inputMessage")
+        let qr = filter.outputImage!.transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+        let symbol = CIContext().createCGImage(qr, from: qr.extent)!
+        context.interpolationQuality = .none
+        context.draw(symbol, in: CGRect(x: 500, y: 42, width: symbol.width, height: symbol.height))
+        let original = try CaptureSnapshot.png(context.makeImage()!)
+        try original.write(to: url)
+        let imported = try CaptureSnapshot.openImage(at: url)
+        var times: [Double] = []
+        for _ in 0..<10 {
+            let start = ProcessInfo.processInfo.systemUptime
+            let result = try await CaptureText.recognize(imported.image)
+            times.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            precondition(result.text == fixture.lines.joined(separator: "\n"))
+            precondition(Set(result.qrCodes) == Set([fixture.payload, link]) && result.links == [link])
+        }
+        guard let french = CaptureText.availableLanguages.first(where: { $0.languageCode?.identifier == "fr" }) else {
+            throw BridgeError(message: "French Vision language unavailable on this test machine.")
+        }
+        let explicit = try await CaptureText.recognize(imported.image, language: french.minimalIdentifier)
+        precondition(explicit.text.contains("Montréal"))
+        do { _ = try await CaptureText.recognize(imported.image, language: "unsupported-test-language")
+            preconditionFailure("Unsupported language was silently accepted")
+        } catch is BridgeError {}
+        let files = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        let bytes = try Data(contentsOf: url)
+        precondition(files == ["two-codes.png"] && bytes == original)
+        let session = await CaptureTextSession()
+        let slow = Task { try await session.read {
+            // Simulate a framework that ignores cancellation during model setup.
+            try? await Task.detached { try await Task.sleep(for: .milliseconds(750)) }.value
+            return CaptureText(text: "stale", qrCodes: [])
+        } }
+        try await Task.sleep(for: .milliseconds(60))
+        let cancelTime = ProcessInfo.processInfo.systemUptime
+        await session.cancel()
+        do { _ = try await slow.value; preconditionFailure("Cancelled text was delivered") } catch is CancellationError {}
+        precondition(ProcessInfo.processInfo.systemUptime - cancelTime < 0.3)
+        print("PASS immediate cancellation while recognition is still winding down")
+        print("PASS imported image, explicit and automatic languages, both QR codes and URL detection")
+        print("Vision first request in fresh process (ms): \(times[0]); nine warm requests (ms): \(times.dropFirst().sorted())")
+    }
+
+    @MainActor private static func checkCaptureText() async throws {
+        let fixture = textFixture()
+        let blank = try await CaptureText.recognize(fixture.blank)
+        precondition(blank.text.isEmpty && blank.qrCodes.isEmpty)
+        let result = try await CaptureText.recognize(fixture.image)
+        precondition(result.text == fixture.lines.joined(separator: "\n"), "Recognition changed the synthetic text.")
+        precondition(result.qrCodes == [fixture.payload], "Recognition changed the synthetic QR payload.")
+        precondition(CaptureText.clipboardText(result.text, keepLineBreaks: false) == fixture.lines.joined(separator: " "))
+        precondition(CaptureText.clipboardText(result.text, keepLineBreaks: true) == result.text)
+        let cancelled = Task { try await CaptureText.recognize(fixture.image) }
+        cancelled.cancel()
+        do {
+            _ = try await cancelled.value
+            preconditionFailure("Cancelled recognition returned a result.")
+        } catch is CancellationError {}
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        clipboard.setString("Existing clipboard contents", forType: .string)
+        func respond(to result: CaptureText, with response: NSApplication.ModalResponse) {
+            let timer = Timer(timeInterval: 0.05, repeats: false) { _ in
+                MainActor.assumeIsolated { NSApp.stopModal(withCode: response) }
+            }
+            RunLoop.main.add(timer, forMode: .modalPanel)
+            result.present(pasteboard: clipboard)
+            timer.invalidate()
+        }
+        respond(to: blank, with: .alertFirstButtonReturn)
+        respond(to: result, with: .alertThirdButtonReturn)
+        precondition(clipboard.string(forType: .string) == "Existing clipboard contents")
+        respond(to: result, with: .alertSecondButtonReturn)
+        precondition(clipboard.string(forType: .string) == fixture.payload)
+        print("PASS: transient English and French text, literal QR payload, blank selection, clipboard formatting, cancellation")
+    }
+
+    @MainActor private static func checkLiveCaptureText() async throws {
+        guard let screen = NSScreen.main, let display = screen.shotDisplayID else {
+            throw BridgeError(message: "No test display is available.")
+        }
+        let viewport = CGRect(x: floor(screen.visibleFrame.midX - 245), y: floor(screen.visibleFrame.midY - 140),
+                              width: 490, height: 280)
+        let window = NSWindow(contentRect: viewport, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.level = .floating
+        window.hasShadow = false
+        let fixture = textFixture()
+        let image = NSImageView(image: NSImage(cgImage: fixture.image, size: viewport.size))
+        image.imageScaling = .scaleAxesIndependently
+        window.contentView = image
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        try await Task.sleep(for: .milliseconds(350))
+        let region = CGRect(x: viewport.minX - screen.frame.minX, y: screen.frame.maxY - viewport.maxY,
+                            width: viewport.width, height: viewport.height)
+        let source = try await ScreenCaptureSource.resolve(.area(display, region))
+        let result = try await CaptureText.recognize(source.screenshot())
+        precondition(result.text == fixture.lines.joined(separator: "\n") && result.qrCodes == [fixture.payload])
+        print("PASS: live ScreenCaptureKit selection reads the synthetic text and QR code")
     }
 
     @MainActor
@@ -48,6 +232,8 @@ struct ExtendedCaptureHarness {
                                                    width: 320, height: 180), styleMask: [.titled], backing: .buffered, defer: false)
         fixture.title = "ShotSense Synthetic Recording Fixture"
         fixture.backgroundColor = .systemIndigo
+        fixture.level = .floating
+        fixture.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         fixture.orderFrontRegardless()
         defer { fixture.orderOut(nil) }
         try await Task.sleep(for: .milliseconds(350))
@@ -61,15 +247,39 @@ struct ExtendedCaptureHarness {
             app.windows.first { $0.isVisible && $0.title == name }?.contentView
         }
 
-        for format in [RecordingFormat.video, .gif] {
-            let selection = NativeSelection.window(display, CGWindowID(fixture.windowNumber))
+        final class RestartMark { var at: ContinuousClock.Instant? }
+        for cycle in 0..<10 {
+            let format: RecordingFormat = cycle % 2 == 0 ? .video : .gif
+            let restartMark = RestartMark()
+            let cancelled = cycle % 4 >= 2
+            fixture.orderFrontRegardless()
+            let id = CGWindowID(fixture.windowNumber)
+            let visible = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard visible.windows.contains(where: { $0.windowID == id }) else {
+                throw BridgeError(message: "The synthetic window was unavailable before recording cycle \(cycle + 1).")
+            }
+            let selection = NativeSelection.window(display, id)
             let recording = Task {
                 try await RecordingCapture.run(selection: selection, format: format) { url in
+                    precondition(!cancelled, "A cancelled capture was delivered.")
                     if format == .video {
                         let asset = AVURLAsset(url: url)
                         let duration = try await asset.load(.duration)
                         let tracks = try await asset.loadTracks(withMediaType: .video)
                         precondition(duration.seconds > 0.5 && tracks.count == 1)
+                        let descriptions = try await tracks[0].load(.formatDescriptions)
+                        let subtype = descriptions.first.map(CMFormatDescriptionGetMediaSubType)
+                        let expected: FourCharCode = RecordingPreferences.usesHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+                        precondition(subtype == expected, "Unexpected video codec")
+                        let natural = try await tracks[0].load(.naturalSize)
+                        let limit = RecordingPreferences.videoLimits(maxHeight: RecordingPreferences.maxHeight)
+                        precondition(natural.height <= limit.height && natural.width <= limit.width, "Video exceeds the resolution limit: \(natural)")
+                        if let restarted = restartMark.at {
+                            // Only footage after Restart is kept.
+                            let since = restarted.duration(to: .now)
+                            precondition(duration.seconds <= Double(since.components.seconds) + Double(since.components.attoseconds) / 1e18 + 0.25,
+                                         "Restart kept earlier footage: \(duration.seconds)s")
+                        }
                     } else {
                         let gif = CGImageSourceCreateWithURL(url as CFURL, nil)
                         precondition(gif.map(CGImageSourceGetCount) ?? 0 > 5)
@@ -91,16 +301,48 @@ struct ExtendedCaptureHarness {
                 }
                 try await Task.sleep(for: .milliseconds(40))
             }
-            for color in [NSColor.systemPink, .systemTeal, .systemOrange, .systemIndigo] {
-                fixture.backgroundColor = color
-                fixture.display()
-                try await Task.sleep(for: .milliseconds(240))
+            if cancelled {
+                button("Cancel", in: controls(format.name))?.performClick(nil)
+                do {
+                    try await recording.value
+                    preconditionFailure("The recording finished after cancellation.")
+                } catch is CancellationError {}
+            } else {
+                if cycle == 8 {
+                    // Restart discards the footage so far and records a new take.
+                    try await Task.sleep(for: .milliseconds(1500))
+                    restartMark.at = .now
+                    button("Restart", in: controls(format.name))?.performClick(nil)
+                    try await Task.sleep(for: .milliseconds(80))
+                    while button("Restart", in: controls(format.name))?.isEnabled != true {
+                        guard ContinuousClock.now < deadline + .seconds(16) else { throw BridgeError(message: "Restart did not start a new take.") }
+                        try await Task.sleep(for: .milliseconds(40))
+                    }
+                } else if cycle % 4 == 0 {
+                    // Pause and resume: the delivered file is the joined segments.
+                    button("Pause", in: controls(format.name))?.performClick(nil)
+                    while button("Resume", in: controls(format.name)) == nil {
+                        guard ContinuousClock.now < deadline + .seconds(8) else { throw BridgeError(message: "Pause did not take effect.") }
+                        try await Task.sleep(for: .milliseconds(40))
+                    }
+                    try await Task.sleep(for: .milliseconds(400))
+                    button("Resume", in: controls(format.name))?.performClick(nil)
+                    while button("Pause", in: controls(format.name))?.isEnabled != true {
+                        guard ContinuousClock.now < deadline + .seconds(16) else { throw BridgeError(message: "Resume did not start a new segment.") }
+                        try await Task.sleep(for: .milliseconds(40))
+                    }
+                }
+                for color in [NSColor.systemPink, .systemTeal, .systemOrange, .systemIndigo] {
+                    fixture.backgroundColor = color
+                    fixture.display()
+                    try await Task.sleep(for: .milliseconds(240))
+                }
+                button("Stop", in: controls(format.name))?.performClick(nil)
+                try await recording.value
             }
-            button("Stop", in: controls(format.name))?.performClick(nil)
-            try await recording.value
             precondition(controls(format.name) == nil)
         }
-        print("PASS: ScreenCaptureKit live synthetic window → MP4 and GIF, with Start and Stop controls")
+        print("PASS: 10 live ScreenCaptureKit recording cycles with MP4 and GIF delivery, pause and resume, restart, cancellation and panel teardown")
     }
 
     @MainActor
@@ -113,6 +355,7 @@ struct ExtendedCaptureHarness {
                                                y: floor(screen.visibleFrame.midY - size.height / 2)), size: size)
         let board = NSWindow(contentRect: viewport, styleMask: [.borderless], backing: .buffered, defer: false)
         board.level = .floating
+        board.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         board.hasShadow = false
         let view = NSImageView()
         view.imageScaling = .scaleAxesIndependently

@@ -148,13 +148,17 @@ class Core(unittest.TestCase):
         with self.assertRaises(ValueError):backfill.apply(self.s,file,plan['digest'])
         self.assertTrue(path.exists())
     def test_tags_preserve_and_undo_only_added(self):
-        class Tags(FakeNative):
-            tags=['UserTag','VSCode']
-            def call(self,mode,path,data=None,timeout=None):
-                if data:self.tags=sorted(set(t for t in self.tags if t not in data.get('remove',[]))|set(data.get('add',[])))
-                return {'tags':self.tags.copy()}
-        native=Tags();self.s.native=native;self.s.config['tags']=True;_,row=self.analyzed();j=self.s.rename(row);self.assertEqual(set(native.tags),{'UserTag','VSCode','Development'})
-        native.tags.append('LaterUserTag');self.s.undo(j);self.assertEqual(set(native.tags),{'UserTag','VSCode','LaterUserTag'})
+        self.s.config['tags']=True
+        source,row=self.analyzed()
+        def tags(path, data=None):
+            return Native(self.config).call('tags',path,data)['tags']
+        tags(source,{'add':['UserTag','VSCode']})
+        journal=self.s.rename(row)
+        target=Path(self.s.row(row['id'])['current_path'])
+        self.assertEqual(set(tags(target)),{'UserTag','VSCode','Development'})
+        tags(target,{'add':['LaterUserTag']})
+        self.s.undo(journal)
+        self.assertEqual(set(tags(source)),{'UserTag','VSCode','LaterUserTag'})
     def test_paused_recovery_keeps_original(self):
         source,row=self.analyzed();self.intent(row,self.s.target_for(row));self.s.pause(True);self.s.recover();self.assertTrue(source.exists())
     def test_paused_restart_resume_recovers_once(self):
@@ -191,14 +195,16 @@ class Core(unittest.TestCase):
         with self.assertRaises(ValueError):backfill.apply(self.s,proposal['path'],proposal['digest'])
         self.assertTrue(a.exists());self.assertTrue(b.exists())
     def test_tags_deferred_retried_from_journal(self):
-        class Failed(FakeNative):
-            def call(self,*args,**kwargs):raise Retryable('tags-timeout')
-        self.s.config['tags']=True;self.s.native=Failed();_,row=self.analyzed();self.s.rename(row)
+        self.s.config['tags']=True
+        _,row=self.analyzed()
+        with patch('screenshot_manager.engine.write_finder_tags',side_effect=OSError('fixture interruption')):
+            self.s.rename(row)
         self.assertEqual(self.s.db.execute('SELECT tags_done FROM journal').fetchone()[0],0)
-        self.s.native=FakeNative();self.s.recover();self.assertEqual(self.s.db.execute('SELECT tags_done FROM journal').fetchone()[0],1)
+        self.s.recover()
+        self.assertEqual(self.s.db.execute('SELECT tags_done FROM journal').fetchone()[0],1)
     def test_native_timeout_does_not_generate_label(self):
         n=Native(self.config)
-        with patch('screenshot_manager.native.subprocess.run',side_effect=subprocess.TimeoutExpired('ocr',1)):
+        with patch('screenshot_manager.native.Native._worker_call',side_effect=subprocess.TimeoutExpired('ocr',1)):
             with self.assertRaisesRegex(Retryable,'ocr-timeout'):n.analyze(SAMPLE)
     def test_model_routing_and_event_app(self):
         n=Native(self.config);calls=[]
@@ -207,6 +213,7 @@ class Core(unittest.TestCase):
             if mode=='ocr':return {'text':'An ambiguous topic with enough text for a language model'}
             return {'app':'Fake','slug':'useful-specific-topic','category':'Work'}
         n.call=call;value=n.analyze(SAMPLE,'Brave');self.assertEqual(value['app'],'Brave');self.assertEqual(calls,['ocr','text'])
+        n.config['foundation_model_pixels']=True
         calls.clear();n.call=lambda mode,path=None,data=None,timeout=None: (calls.append(mode) or ({'text':''} if mode=='ocr' else {'app':'Unknown','slug':'connected-boxes','category':'Other'}))
         n.analyze(SAMPLE);self.assertEqual(calls,['ocr','image'])
     def test_app_name_idempotence_and_leading_digit(self):
@@ -219,6 +226,24 @@ class Core(unittest.TestCase):
     def test_bare_url_query_redaction(self):
         safe=redact('example.com/settings?account=2345#value\nftp://example.com/file?code=123')
         self.assertNotIn('account=',safe);self.assertNotIn('code=',safe);self.assertNotIn('#value',safe)
+    def test_unavailable_model_keeps_successful_ocr_and_pixels_require_opt_in(self):
+        native=Native(self.config)
+        calls=[]
+        def call(mode,*args,**kwargs):
+            calls.append(mode)
+            if mode=='ocr':
+                return {'text':'', 'uniform':False}
+            raise Retryable('model-unavailable')
+        native.call=call
+        default=native.analyze(SAMPLE)
+        self.assertEqual(calls,['ocr'])
+        self.assertEqual(default['slug'],'visual-content')
+        native.config['foundation_model_pixels']=True
+        opted_in=native.analyze(SAMPLE)
+        self.assertEqual(calls,['ocr','ocr','image'])
+        self.assertEqual(opted_in['method'],'ocr-fallback')
+        self.assertEqual(opted_in['slug'],default['slug'])
+
     def test_rules_skip_models(self):
         n=Native(self.config);modes=[]
         n.call=lambda mode,*a,**kw:(modes.append(mode) or {'text':'Python Traceback'})

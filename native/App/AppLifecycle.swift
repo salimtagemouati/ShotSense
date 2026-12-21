@@ -40,13 +40,55 @@ import AppKit
     }
 }
 
+/// Prunes private drop files once a minute, but only while some remain. Preparing a new
+/// drop file restarts it, so an idle session with an empty store has no periodic wakeup.
+@MainActor enum DropFileMaintenance {
+    private static var task: Task<Void, Never>?
+    private static var restartRequested = false
+    private static var stopped = false
+
+    static func start() {
+        guard !stopped else { return }
+        guard task == nil else { restartRequested = true; return }
+        task = Task.detached(priority: .utility) {
+            while !Task.isCancelled {
+                let remaining = (try? TemporaryCaptureAssets.shared.prune()) ?? 0
+                if remaining == 0 { break }
+                do { try await Task.sleep(for: .seconds(60)) } catch { break }
+            }
+            await MainActor.run {
+                task = nil
+                if restartRequested { restartRequested = false; start() }
+            }
+        }
+    }
+
+    static func stop() {
+        stopped = true
+        task?.cancel()
+        task = nil
+    }
+}
+
 @MainActor final class ShotSenseDelegate: NSObject, NSApplicationDelegate {
     private var confirmingQuit = false
     private var instanceObserver: NSObjectProtocol?
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        AutomationURL.handle(urls)
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Start as a menu bar app so no Dock icon flashes; windows bring it back while open.
+        if !DockPolicy.alwaysShow { NSApp.setActivationPolicy(.accessory) }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DropFileMaintenance.start()
+        DockPolicy.start()
         CaptureWorkspace.shared.startCaptureServices(model: .shared)
+        ThumbnailCache.purgeOnMemoryPressure()
         let center = NSWorkspace.shared.notificationCenter
         // Older retained bundles do not acquire the lease. Ask those copies to quit normally.
         instanceObserver = center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification,
@@ -60,6 +102,7 @@ import AppKit
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        DropFileMaintenance.stop()
         if let instanceObserver { NSWorkspace.shared.notificationCenter.removeObserver(instanceObserver) }
     }
 

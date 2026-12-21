@@ -32,8 +32,16 @@ func click(_ point: CGPoint) {
     post(.leftMouseUp, at: point)
 }
 
-guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: "local.shotsense.library.staging").first,
-      let front = NSWorkspace.shared.frontmostApplication,
+let expectedBundle = ProcessInfo.processInfo.environment["SHOTSENSE_TEST_BUNDLE"].map { URL(fileURLWithPath: $0) }
+    ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/ShotSense.app")
+guard let targetIdentifier = Bundle(url: expectedBundle)?.bundleIdentifier else { fail("Expected a signed app bundle.") }
+let iconLabel = ProcessInfo.processInfo.environment["SHOTSENSE_TEST_STATUS_LABEL"] ?? "ShotSense"
+let peers = NSRunningApplication.runningApplications(withBundleIdentifier: targetIdentifier)
+guard peers.count == 1, let app = peers.first,
+      app.bundleURL?.resolvingSymlinksInPath().path == expectedBundle.resolvingSymlinksInPath().path else {
+    fail("Expected \(expectedBundle.path). Running ShotSense copies: \(peers.compactMap { $0.bundleURL?.path }).")
+}
+guard let front = NSWorkspace.shared.frontmostApplication,
       let window = attribute(AXUIElementCreateApplication(front.processIdentifier), "AXFocusedWindow"),
       let fullScreen = attribute(window as! AXUIElement, "AXFullScreen") as? Bool,
       fullScreen == !CommandLine.arguments.contains("desktop")
@@ -50,7 +58,7 @@ post(.mouseMoved, at: bar)
 Thread.sleep(forTimeInterval: 1)
 let icon = stride(from: display.minX, to: display.maxX, by: 6).map { CGPoint(x: $0, y: bar.y + 14) }.first { point in
     guard let hit = element(at: point) else { return false }
-    return attribute(hit, "AXDescription") as? String == "ShotSense" && attribute(hit, "AXRole") as? String == "AXMenuBarItem"
+    return attribute(hit, "AXDescription") as? String == iconLabel && attribute(hit, "AXRole") as? String == "AXMenuBarItem"
 }
 guard let icon else { fail("ShotSense status item is not visible on the main display.") }
 click(icon)
@@ -78,7 +86,7 @@ for delta in stride(from: 8, through: 36, by: 3) {
             guard !visibleWindows().contains(where: { $0["kCGWindowName"] as? String == "Select an area" }),
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == front.processIdentifier
             else { fail("Escape did not restore the original app.") }
-            print("PASS: \(front.localizedName ?? "App"), full screen=\(fullScreen), status click → Capture Area → Escape.")
+            print("PASS: \(expectedBundle.path), \(front.localizedName ?? "App"), full screen=\(fullScreen), status click → Capture Area → Escape.")
             exit(0)
         }
     }

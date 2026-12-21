@@ -33,9 +33,10 @@ struct ShotSenseApp: App {
     @Environment(\.openSettings) private var openSettings
     var body: some Scene {
         Window("ShotSense",id:"library") {
-            LibraryView(model:model)
-                .frame(minWidth:820,minHeight:540)
-                .preferredColorScheme(AppAppearance.colorScheme(model.appearance))
+            LibraryWindowContent {
+                LibraryView(model:model)
+                    .preferredColorScheme(AppAppearance.colorScheme(model.appearance))
+            }.frame(minWidth:820,minHeight:540)
         }.defaultSize(width:1180,height:760)
         .onChange(of: scenePhase, initial: true) {
             CaptureWorkspace.shared.start(model: model, openPreferences: { openSettings(); NSApp.activate() }) {
@@ -47,11 +48,14 @@ struct ShotSenseApp: App {
                 Button("Open ShotSense Library") { CaptureWorkspace.shared.reopenLibrary() }.keyboardShortcut("o")
                 Button("Refresh Library") {Task {await model.refresh()}}.keyboardShortcut("r")}
             CommandMenu("Screenshot") {
+                Button("All-In-One Capture…") { CaptureWorkspace.shared.allInOne() }
                 Button("Capture Area") { CaptureWorkspace.shared.capture(.area) }
                 Button("Capture Area & Copy") { CaptureWorkspace.shared.capture(.area, action: .copy) }
                 Button("Capture Previous Area") { CaptureWorkspace.shared.capture(.area, reuseArea: true) }
                 Button("Capture Fullscreen") { CaptureWorkspace.shared.capture(.fullscreen) }
                 Button("Capture Window") { CaptureWorkspace.shared.capture(.window) }
+                Button("Capture Text…") { CaptureWorkspace.shared.captureText() }
+                Button("Read Text from Image…") { CaptureWorkspace.shared.readTextFromImage() }
                 Button("Scrolling Capture…") { CaptureWorkspace.shared.captureScrolling() }
                 Menu("Recording") {
                     Button("Record Screen…") { CaptureWorkspace.shared.record(.fullscreen) }
@@ -65,7 +69,7 @@ struct ShotSenseApp: App {
                 Button("Pin Screenshot") {if let item=model.current {Task {await model.pin(item)}}}.keyboardShortcut("p",modifiers:[.command,.shift]).disabled(model.current?.available != true || model.preparingImage)
                 Divider()
                 Button("Copy Image") {if let item=model.current {Task {await model.copyImage(item)}}}.keyboardShortcut("c",modifiers:[.command,.shift]).disabled(model.current?.available != true || model.preparingImage)
-                Button("Copy Recognized Text") {if let item=model.current {Task {await model.copyRecognizedText(item)}}}.keyboardShortcut("c",modifiers:[.command,.option]).disabled(model.current?.available != true || (model.current?.id ?? 0) <= 0)
+                Button("Copy Recognized Text") {if let item=model.current {Task {await model.copyRecognizedText(item)}}}.keyboardShortcut("c",modifiers:[.command,.option]).disabled(model.current?.available != true || model.current?.metadata_current != true || (model.current?.id ?? 0) <= 0)
                 Button("Save Copy…") {if let item=model.current {Task {await model.saveCopy(item)}}}.keyboardShortcut("s",modifiers:[.command,.shift]).disabled(model.current?.available != true || model.preparingImage)
                 }.disabled(model.editingSession != nil)
             }
@@ -78,14 +82,21 @@ struct ShotSenseApp: App {
     }
 }
 struct LibraryView: View {
+    private static let sidebarIcon = Bundle.main.url(forResource: "ShotSense-icon", withExtension: "png")
+        .flatMap { NSImage(contentsOf: $0) }
+
     @ObservedObject var model:LibraryModel
+    @ObservedObject private var recordings = RecordingLibrary.shared
     @FocusState private var searchFocused:Bool
     @ViewState private var confirmCancel=false
     var body: some View {
         NavigationSplitView {
             sidebar.navigationSplitViewColumnWidth(min:170,ideal:185,max:240)
         } content: {
-            results.navigationSplitViewColumnWidth(min:280,ideal:330,max:460)
+            Group {
+                if model.scope=="recordings" {RecordingsList(library:recordings,query:model.query)}
+                else {LibraryResults(model:model)}
+            }.navigationSplitViewColumnWidth(min:280,ideal:330,max:460)
         } detail: {
             VStack(spacing:0) {
                 if let error=model.error {
@@ -95,7 +106,11 @@ struct LibraryView: View {
                         Button("Retry") {Task {await model.refresh()}}
                     }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(.quaternary)
                 }
-                if let item=model.current {CaptureDetail(item:item,model:model)}
+                if model.scope=="recordings" {
+                    if let item=recordings.current {RecordingDetail(item:item,library:recordings)}
+                    else {ContentUnavailableView("Select a recording",systemImage:"film",description:Text("Play it here, or drag it straight into a message or document."))}
+                }
+                else if let item=model.current {CaptureDetail(item:item,model:model)}
                 else {emptyDetail}
             }
         }
@@ -113,7 +128,7 @@ struct LibraryView: View {
                     .accessibilityLabel("Settings").help("Settings (⌘,)")
             }
         }
-        .searchable(text:$model.query,placement:.toolbar,prompt:"Search screenshots")
+        .searchable(text:$model.query,placement:.toolbar,prompt:model.scope=="recordings" ? "Search recordings" : "Search text, apps or names")
         .searchFocused($searchFocused)
         .onChange(of:model.focusSearch) {searchFocused=true}
         .sheet(item:$model.editingSession, onDismiss: { AppLifecycle.shared.sheetDidDismiss() }) { session in AnnotationEditor(session: session) }
@@ -140,7 +155,7 @@ struct LibraryView: View {
     var sidebar: some View {
         VStack(spacing:0) {
             HStack(spacing:8) {
-                if let url=Bundle.main.url(forResource:"ShotSense-icon",withExtension:"png"), let icon=NSImage(contentsOf:url) {
+                if let icon = Self.sidebarIcon {
                     Image(nsImage:icon).resizable().aspectRatio(contentMode:.fit).frame(width:32,height:32).accessibilityHidden(true)
                 }
                 Text("ShotSense").font(.headline)
@@ -151,6 +166,9 @@ struct LibraryView: View {
                     Label("All Screenshots",systemImage:"photo.on.rectangle").tag("all")
                     Label("Processing",systemImage:"clock").tag("pending")
                     Label("Needs Attention",systemImage:"exclamationmark.circle").tag("attention")
+                }
+                Section("Media") {
+                    Label("Recordings",systemImage:"film").tag("recordings")
                 }
                 Section("Filter by category") {
                     Picker("Category",selection:$model.category) {
@@ -172,45 +190,6 @@ struct LibraryView: View {
             }.padding(16).frame(maxWidth:.infinity,alignment:.leading)
         }
     }
-    var results: some View {
-        VStack(spacing:0) {
-            HStack {
-                Text(model.scope=="attention" ? "Needs Attention" : model.scope=="pending" ? "Processing" : "Screenshots").font(.headline)
-                Spacer()
-                if model.loading {ProgressView().controlSize(.small)} else {Text(model.total.formatted()).foregroundStyle(.secondary).monospacedDigit()}
-            }.padding(16)
-            Divider()
-            if model.items.isEmpty && !model.loading {
-                ContentUnavailableView(model.query.isEmpty ? "No screenshots here" : "No matches",systemImage:model.query.isEmpty ? "photo" : "magnifyingglass",description:Text(model.query.isEmpty ? "New captures appear here after the service detects them. Your existing files stay in their folder." : "Try a project name, app, or words visible in the screenshot."))
-                if !model.query.isEmpty || model.scope != "all" || !model.category.isEmpty {Button("Clear Filters") {model.query="";model.scope="all";model.category=""}.padding(.bottom,16)}
-            } else {
-                List(selection:$model.selected) {
-                    ForEach(model.items) {item in
-                        HStack(alignment:.center,spacing:12) {
-                            Thumbnail(item:item).frame(width:76,height:58).background(Color(nsColor:.controlBackgroundColor)).clipShape(RoundedRectangle(cornerRadius:5))
-                            VStack(alignment:.leading,spacing:5) {
-                                Text(item.subject).font(.system(size:13,weight:.medium)).lineLimit(2)
-                                Text([item.app.isEmpty ? "Unknown app" : item.app,String(item.capture_time.prefix(10))].joined(separator:" · ")).font(.caption).foregroundStyle(.secondary)
-                                if !item.available || !["done","historical","undone"].contains(item.state) {
-                                    Text(item.available ? item.stateLabel : "File unavailable").font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer(minLength:0)
-                        }.padding(.vertical,6).tag(item.id)
-                        .accessibilityElement(children:.combine)
-                        .contextMenu {
-                            Button("Reveal in Finder") {Task {await model.reveal(item)}}.disabled(!item.available)
-                            Button("Copy Screenshot File") {Task {await model.copyFile(item)}}.disabled(!item.available)
-                            ScreenshotActionMenu(item:item,model:model)
-                        }
-                        .onDrag {QuickActions.shared.itemProvider(for:item,onFailure:{model.error=$0})}
-                    }
-                    if model.hasMore {Button("Load More") {Task {await model.refresh(more:true)}}.disabled(model.loading)}
-                }.listStyle(.inset)
-                .onKeyPress(.space) {if model.current?.available==true {model.enlarged=true;return .handled};return .ignored}
-            }
-        }
-    }
     var emptyDetail: some View {
         ContentUnavailableView("Find it when you need it",systemImage:"viewfinder",description:Text("Select a screenshot to preview it. Search names, apps and recognized text—all on this Mac."))
     }
@@ -219,50 +198,102 @@ struct CaptureDetail: View {
     let item:Capture
     @ObservedObject var model:LibraryModel
     @ViewState private var cancelConfirmation=false
+    @ViewState private var showsText=false
     var body: some View {
         VStack(alignment:.leading,spacing:0) {
-            HStack {
-                Text(item.app.isEmpty ? "Screenshot" : item.app).font(.headline).lineLimit(1)
-                Spacer()
-                if model.preparingImage {ProgressView().controlSize(.small).accessibilityLabel("Preparing screenshot")}
-                Button {Task {await model.edit(item)}} label:{Image(systemName:"pencil.tip.crop.circle")}.accessibilityLabel("Annotate screenshot").help("Annotate a copy (⌘E)").disabled(!item.available || model.preparingImage)
-                Button {Task {await model.pin(item)}} label:{Image(systemName:"pin")}.accessibilityLabel("Pin screenshot").help("Pin above other windows (⇧⌘P)").disabled(!item.available || model.preparingImage)
-                Menu {ScreenshotActionMenu(item:item,model:model)} label:{Image(systemName:"ellipsis.circle")}.accessibilityLabel("More screenshot actions").help("Copy image, text, or save a copy")
-                Button {model.enlarged=true} label:{Image(systemName:"arrow.up.left.and.arrow.down.right")}.accessibilityLabel("Enlarge preview").help("Enlarge preview (Space)").disabled(!item.available)
-                Button {Task {await model.copyFile(item)}} label:{Image(systemName:"doc.on.doc")}.accessibilityLabel("Copy screenshot").help("Copy screenshot").disabled(!item.available)
-                Button {Task {await model.reveal(item)}} label:{Image(systemName:"folder")}.accessibilityLabel("Reveal in Finder").help("Reveal in Finder (⇧⌘R)").keyboardShortcut("r",modifiers:[.command,.shift]).disabled(!item.available)
-            }.padding(18)
-            Group {
-                if item.available {Thumbnail(item:item,size:1600).padding(22).onDrag {QuickActions.shared.itemProvider(for:item,onFailure:{model.error=$0})}}
-                else {ContentUnavailableView("Preview unavailable",systemImage:"photo.badge.exclamationmark",description:Text("This file was moved, replaced or changed. Refresh to check its location. No file has been deleted."))}
-            }.frame(maxWidth:.infinity,maxHeight:.infinity).background(Color(nsColor:.underPageBackgroundColor))
-            ScrollView {
-                VStack(alignment:.leading,spacing:12) {
-                    Text(item.subject).font(.title2.weight(.semibold)).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
-                    HStack {Text(item.category.isEmpty ? "Uncategorized" : item.category);Text("·");Text(item.stateLabel)}.font(.callout).foregroundStyle(.secondary)
-                    Text(item.dateLabel).font(.callout).foregroundStyle(.secondary)
-                    if !item.message.isEmpty {Label(item.message,systemImage:"info.circle").font(.callout).fixedSize(horizontal:false,vertical:true)}
-                    if model.bridge.allowControls && ["pending","analyzed","cancelled"].contains(item.state) {
-                        HStack {
-                            Button("Retry Processing") {Task {await model.action("retry",id:item.id)}}.disabled(model.working || !item.available)
-                            if item.state != "cancelled" {Button("Cancel Processing") {cancelConfirmation=true}.disabled(model.working)}
-                        }
-                    }
-                    DisclosureGroup("File and recognized text") {
-                        VStack(alignment:.leading,spacing:10) {
-                            Text(item.filename).font(.callout).textSelection(.enabled)
-                            Text(item.current_path).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                            Text(item.snippet.isEmpty ? "No recognized text available." : item.snippet).font(.callout).textSelection(.enabled)
-                            Text("Naming source: \(item.analysis_method.isEmpty ? "Not yet analyzed" : item.analysis_method)").font(.caption).foregroundStyle(.secondary)
-                        }.frame(maxWidth:.infinity,alignment:.leading).padding(.top,8)
-                    }
-                    if let notice=model.notice {Text(notice).font(.caption).foregroundStyle(.secondary)}
-                }.frame(maxWidth:.infinity,alignment:.leading).padding(22)
-            }.frame(maxHeight:260)
+            header
+            Divider()
+            preview
+            Divider()
+            info
         }.confirmationDialog("Cancel automatic processing?",isPresented:$cancelConfirmation,titleVisibility:.visible) {
             Button("Keep Original File") {Task {await model.action("cancel",id:item.id)}}
             Button("Continue Processing",role:.cancel) {}
         } message:{Text("The screenshot remains in its folder. You can retry processing later. Current text recognition may finish before the request takes effect.")}
+    }
+
+    private var header: some View {
+        HStack(alignment:.center,spacing:12) {
+            VStack(alignment:.leading,spacing:2) {
+                Text(item.cleanTitle).font(.title3.weight(.semibold)).lineLimit(1).textSelection(.enabled)
+                Text([item.appLabel,item.captureDate?.formatted(date:.abbreviated,time:.shortened) ?? item.dateLabel].joined(separator:" · "))
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength:8)
+            if model.preparingImage {ProgressView().controlSize(.small).accessibilityLabel("Preparing screenshot")}
+            ControlGroup {
+                Button {Task {await model.edit(item)}} label:{Label("Annotate",systemImage:"pencil.tip.crop.circle")}
+                    .help("Annotate a copy (⌘E)").disabled(!item.available || model.preparingImage)
+                Button {Task {await model.pin(item)}} label:{Label("Pin",systemImage:"pin")}
+                    .help("Pin above other windows (⇧⌘P)").disabled(!item.available || model.preparingImage)
+                Button {Task {await model.copyFile(item)}} label:{Label("Copy",systemImage:"doc.on.doc")}
+                    .help("Copy screenshot").disabled(!item.available)
+                Button {Task {await model.reveal(item)}} label:{Label("Reveal in Finder",systemImage:"folder")}
+                    .help("Reveal in Finder (⇧⌘R)").keyboardShortcut("r",modifiers:[.command,.shift]).disabled(!item.available)
+            }.controlGroupStyle(.navigation).fixedSize()
+            Menu {ScreenshotActionMenu(item:item,model:model)} label:{Image(systemName:"ellipsis.circle")}
+                .menuStyle(.button).buttonStyle(.borderless).fixedSize()
+                .accessibilityLabel("More screenshot actions").help("Copy image, text, or save a copy")
+        }.padding(.horizontal,20).padding(.vertical,14)
+    }
+
+    private var preview: some View {
+        Group {
+            if item.available {
+                Thumbnail(item:item,size:1600)
+                    .shadow(color:.black.opacity(0.18),radius:10,y:3)
+                    .padding(28)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count:2) {model.enlarged=true}
+                    .onDrag {QuickActions.shared.itemProvider(for:item,onFailure:{model.error=$0})}
+                    .help("Drag to share · double-click or press Space to enlarge")
+            } else {
+                ContentUnavailableView("Preview unavailable",systemImage:"photo.badge.exclamationmark",description:Text("This file was moved, replaced or changed. Refresh to check its location. No file has been deleted."))
+            }
+        }.frame(maxWidth:.infinity,maxHeight:.infinity).background(Color(nsColor:.underPageBackgroundColor))
+    }
+
+    private var info: some View {
+        ScrollView {
+            VStack(alignment:.leading,spacing:14) {
+                HStack(spacing:8) {
+                    if !item.category.isEmpty {CategoryTag(text:item.category)}
+                    Text(item.stateLabel).font(.caption).foregroundStyle(item.statusNote == nil ? Color.secondary : Color.orange)
+                    Spacer()
+                }
+                if !item.message.isEmpty {Label(item.message,systemImage:"info.circle").font(.callout).fixedSize(horizontal:false,vertical:true)}
+                if model.bridge.allowControls && ["pending","analyzed","cancelled"].contains(item.state) {
+                    HStack {
+                        Button("Retry Processing") {Task {await model.action("retry",id:item.id)}}.disabled(model.working || !item.available)
+                        if item.state != "cancelled" {Button("Cancel Processing") {cancelConfirmation=true}.disabled(model.working)}
+                    }
+                }
+                VStack(alignment:.leading,spacing:6) {
+                    HStack {
+                        Text("Recognized text").font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button("Copy Text") {Task {await model.copyRecognizedText(item)}}
+                            .buttonStyle(.borderless).font(.callout)
+                            .disabled(item.snippet.isEmpty || !item.available || item.id <= 0)
+                    }
+                    Text(item.snippet.isEmpty ? "No text was recognized in this screenshot." : item.snippet)
+                        .font(.callout).foregroundStyle(item.snippet.isEmpty ? .secondary : .primary)
+                        .lineLimit(showsText ? nil : 4).textSelection(.enabled)
+                        .frame(maxWidth:.infinity,alignment:.leading)
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius:8,style:.continuous).fill(Color.primary.opacity(0.05)))
+                    if item.snippet.count > 220 {
+                        Button(showsText ? "Show Less" : "Show All") {showsText.toggle()}.buttonStyle(.borderless).font(.caption)
+                    }
+                }
+                VStack(alignment:.leading,spacing:3) {
+                    Text(item.filename).font(.caption).textSelection(.enabled)
+                    Text(item.current_path).font(.caption2).foregroundStyle(.secondary).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                    if !item.analysis_method.isEmpty {Text("Named by \(item.analysis_method)").font(.caption2).foregroundStyle(.tertiary)}
+                }
+                if let notice=model.notice {Text(notice).font(.caption).foregroundStyle(.secondary)}
+            }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,20).padding(.vertical,16)
+        }.frame(maxHeight:250)
     }
 }
 struct EnlargedPreview: View {
@@ -289,16 +320,61 @@ struct EnlargedPreview: View {
     }
 }
 
+/// SwiftUI keeps the Library's window, and everything drawn in it, after the user closes it.
+/// While the window is closed, thumbnails and previews drop their decoded pixels and the shared
+/// thumbnail cache is emptied; reopening decodes what is visible again. The view tree itself is
+/// kept, since removing a window's toolbar content while AppKit closes it is unsafe.
+struct LibraryWindowContent<Content: View>: View {
+    @ViewBuilder var content: Content
+    @ViewState private var open = true
+    var body: some View {
+        content
+            .environment(\.libraryWindowClosed, !open)
+            .background(WindowVisibilityObserver(open: $open))
+    }
+}
 
-struct ScreenshotActionMenu: View {
-    let item:Capture
-    @ObservedObject var model:LibraryModel
-    var body:some View {
-        Button("Annotate…") {Task {await model.edit(item)}}.disabled(!item.available || model.preparingImage)
-        Button("Pin Screenshot") {Task {await model.pin(item)}}.disabled(!item.available || model.preparingImage)
-        Divider()
-        Button("Copy Image") {Task {await model.copyImage(item)}}.disabled(!item.available || model.preparingImage)
-        Button("Copy Recognized Text") {Task {await model.copyRecognizedText(item)}}.disabled(!item.available || item.id <= 0)
-        Button("Save Copy…") {Task {await model.saveCopy(item)}}.disabled(!item.available || model.preparingImage)
+private struct WindowVisibilityObserver: NSViewRepresentable {
+    @Binding var open: Bool
+    func makeNSView(context: Context) -> Observer { Observer(open: $open) }
+    func updateNSView(_ view: Observer, context: Context) { view.open = $open }
+
+    @MainActor final class Observer: NSView {
+        var open: Binding<Bool>
+        private var closing = false
+        private var tokens: [NSObjectProtocol] = []
+        init(open: Binding<Bool>) { self.open = open; super.init(frame: .zero) }
+        required init?(coder: NSCoder) { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            tokens.forEach(NotificationCenter.default.removeObserver)
+            tokens = []
+            guard let window else { return }
+            let center = NotificationCenter.default
+            tokens.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.closing = true }
+                // Let AppKit finish closing before SwiftUI updates the window's views. The window may
+                // still report itself visible here while it animates out.
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.closing else { return }
+                        self.closing = false
+                        self.open.wrappedValue = false
+                        Task { await ThumbnailCache.shared.purge() }
+                    }
+                }
+            })
+            for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didBecomeKeyNotification] {
+                tokens.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let window = self.window, window.isVisible,
+                              window.occlusionState.contains(.visible) || window.isKeyWindow else { return }
+                        self.closing = false
+                        if !self.open.wrappedValue { self.open.wrappedValue = true }
+                    }
+                })
+            }
+        }
+        isolated deinit { tokens.forEach(NotificationCenter.default.removeObserver) }
     }
 }

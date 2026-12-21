@@ -7,33 +7,55 @@ import UniformTypeIdentifiers
 /// Geometry is in source-image pixels, with an origin at the top left.
 /// The document never owns a pathname and cannot modify the original capture.
 enum AnnotationTool: String, CaseIterable, Identifiable, Sendable {
-    case arrow, rectangle, ellipse, text, step, highlight, redact
-    var id: String {rawValue}
-    var title: String {
-        switch self {case .arrow:return "Arrow";case .rectangle:return "Rectangle";case .ellipse:return "Ellipse";case .text:return "Text";case .step:return "Step";case .highlight:return "Highlight";case .redact:return "Redact"}
-    }
+    case arrow, line, rectangle, ellipse, pen, text, step, highlight, spotlight, pixelate, blur, redact
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
     var symbol: String {
-        switch self {case .arrow:return "arrow.up.right";case .rectangle:return "rectangle";case .ellipse:return "circle";case .text:return "textformat";case .step:return "1.circle";case .highlight:return "highlighter";case .redact:return "rectangle.fill"}
-    }
-    var isPlaced: Bool { self == .text || self == .step }
-    var usesStroke: Bool { self == .arrow || self == .rectangle || self == .ellipse }
-}
-enum AnnotationColor: String, CaseIterable, Identifiable, Sendable {
-    case red, blue, green, yellow, white, ink
-    var id: String {rawValue}
-    var components: [CGFloat] {
         switch self {
-        case .red:return [0.94,0.16,0.22,1]
-        case .blue:return [0.0,0.4,0.95,1]
-        case .green:return [0.0,0.57,0.33,1]
-        case .yellow:return [1,0.77,0.0,1]
-        case .white:return [1,1,1,1]
-        case .ink:return [0.06,0.07,0.09,1]
+        case .arrow: return "arrow.up.right"
+        case .line: return "line.diagonal"
+        case .rectangle: return "rectangle"
+        case .ellipse: return "circle"
+        case .pen: return "pencil.tip"
+        case .text: return "textformat"
+        case .step: return "1.circle"
+        case .highlight: return "highlighter"
+        case .spotlight: return "light.max"
+        case .blur: return "drop"
+        case .pixelate: return "square.grid.3x3"
+        case .redact: return "rectangle.fill"
         }
     }
-    func cgColor(alpha: CGFloat = 1) -> CGColor {
-        let c=components;return CGColor(colorSpace:CGColorSpace(name:CGColorSpace.sRGB)!,components:[c[0],c[1],c[2],alpha])!
+    var isPlaced: Bool { self == .text || self == .step }
+    var isEffect: Bool { self == .blur || self == .pixelate }
+    var isShape: Bool { self == .rectangle || self == .ellipse }
+    var isPath: Bool { self == .arrow || self == .line || self == .pen }
+    var usesStroke: Bool { isPath || isShape }
+}
+
+enum ArrowStyle: String, CaseIterable {
+    case open, solid, double
+}
+
+struct AnnotationColor: Hashable, Sendable {
+    let r, g, b: CGFloat
+    static let red = Self(r: 0.94, g: 0.16, b: 0.22)
+    static let blue = Self(r: 0, g: 0.4, b: 0.95)
+    static let green = Self(r: 0, g: 0.57, b: 0.33)
+    static let yellow = Self(r: 1, g: 0.77, b: 0)
+    static let white = Self(r: 1, g: 1, b: 1)
+    static let ink = Self(r: 0.06, g: 0.07, b: 0.09)
+    init(r: CGFloat, g: CGFloat, b: CGFloat) {
+        self.r = r; self.g = g; self.b = b
     }
+    init?(_ color: NSColor) {
+        guard let rgb = color.usingColorSpace(.sRGB) else { return nil }
+        self.init(r: rgb.redComponent, g: rgb.greenComponent, b: rgb.blueComponent)
+    }
+    func cgColor(alpha: CGFloat = 1) -> CGColor {
+        CGColor(srgbRed: r, green: g, blue: b, alpha: alpha)
+    }
+    var contrastingText: Self { 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.62 ? .ink : .white }
 }
 enum AnnotationBackground: String, CaseIterable, Identifiable, Sendable {
     case none, paper, midnight, blue
@@ -56,6 +78,10 @@ struct AnnotationMark: Identifiable, Equatable, Sendable {
     var lineWidth: CGFloat
     var text: String
     var fontSize: CGFloat
+    var arrowStyle: ArrowStyle = .open
+    var bend: CGFloat = 0
+    var filled = false
+    var samples: [CGPoint] = []
     var stepNumber: Int
     init(id:UUID=UUID(),tool:AnnotationTool,start:CGPoint,end:CGPoint,color:AnnotationColor = .red,lineWidth:CGFloat = 4,text:String="",fontSize:CGFloat = 28,stepNumber:Int = 1) {
         self.id=id;self.tool=tool;self.start=start;self.end=end;self.color=color;self.lineWidth=lineWidth;self.text=text;self.fontSize=fontSize
@@ -63,8 +89,56 @@ struct AnnotationMark: Identifiable, Equatable, Sendable {
     }
     var rect: CGRect {CGRect(x:min(start.x,end.x),y:min(start.y,end.y),width:abs(end.x-start.x),height:abs(end.y-start.y))}
 }
+enum AnnotationCropRatio: String, CaseIterable {
+    case free = "Free", square = "1:1", landscape = "4:3", wide = "16:9", portrait = "9:16"
+    var units: CGSize? {
+        switch self {
+        case .free: return nil
+        case .square: return CGSize(width: 1, height: 1)
+        case .landscape: return CGSize(width: 4, height: 3)
+        case .wide: return CGSize(width: 16, height: 9)
+        case .portrait: return CGSize(width: 9, height: 16)
+        }
+    }
+    func region(from anchor: CGPoint, to point: CGPoint, within bounds: CGRect, exchangeAxes: Bool) -> CGRect? {
+        guard var units else { return AnnotationGeometry.rect(from: anchor, to: point).integral.intersection(bounds) }
+        if exchangeAxes { units = CGSize(width: units.height, height: units.width) }
+        let origin = CGPoint(x: anchor.x.rounded(), y: anchor.y.rounded())
+        let count = floor(min(abs(point.x-origin.x)/units.width, abs(point.y-origin.y)/units.height))
+        guard count >= 1 else { return nil }
+        let end = CGPoint(x: origin.x + (point.x < origin.x ? -1 : 1) * units.width * count,
+                          y: origin.y + (point.y < origin.y ? -1 : 1) * units.height * count)
+        let rect = AnnotationGeometry.rect(from: origin, to: end)
+        return bounds.contains(rect) ? rect : nil
+    }
+}
+
+/// Image and mark coordinates stay in the original top-left pixel grid.
+struct AnnotationOrientation: Equatable, Sendable {
+    private(set) var turns = 0
+    private(set) var mirrored = false
+    var swapsAxes: Bool { turns % 2 == 1 }
+    mutating func rotateRight() { turns = (turns + (mirrored ? 3 : 1)) % 4 }
+    mutating func flipHorizontal() { mirrored.toggle() }
+    mutating func flipVertical() { turns = (turns + 2) % 4; mirrored.toggle() }
+
+    func transform(for size: CGSize) -> CGAffineTransform {
+        let w = size.width, h = size.height
+        let rotation: CGAffineTransform
+        switch turns {
+        case 1: rotation = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: h, ty: 0)
+        case 2: rotation = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: w, ty: h)
+        case 3: rotation = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: w)
+        default: rotation = .identity
+        }
+        guard mirrored else { return rotation }
+        return rotation.concatenating(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: swapsAxes ? h : w, ty: 0))
+    }
+}
 struct AnnotationState: Equatable, Sendable {
     var marks: [AnnotationMark]=[]
+    var orientation = AnnotationOrientation()
+    var exportScale: CGFloat = 1
     var crop: CGRect?
     var background: AnnotationBackground = .none
     var padding: CGFloat = 48
@@ -75,9 +149,15 @@ struct AnnotationState: Equatable, Sendable {
         AnnotationGeometry.crop(crop, in: size) ?? CGRect(origin: .zero, size: size)
     }
 
-    func outputSize(for size: CGSize) -> CGSize {
+    func canvasSize(for size: CGSize) -> CGSize {
         let region = imageBounds(for: size)
         return CGSize(width: region.width + 2 * effectivePadding, height: region.height + 2 * effectivePadding)
+    }
+    func outputSize(for size: CGSize) -> CGSize {
+        let raw = canvasSize(for: size)
+        let native = orientation.swapsAxes ? CGSize(width: raw.height, height: raw.width) : raw
+        return CGSize(width: max(1, (native.width * exportScale).rounded()),
+                      height: max(1, (native.height * exportScale).rounded()))
     }
 }
 struct AnnotationDocument: Sendable {
@@ -140,8 +220,8 @@ enum AnnotationGeometry {
         return mark
     }
     static func validated(_ mark:AnnotationMark,in size:CGSize) -> AnnotationMark? {
-        guard [mark.start.x,mark.start.y,mark.end.x,mark.end.y,mark.lineWidth,mark.fontSize,size.width,size.height].allSatisfy({$0.isFinite}),size.width>0,size.height>0 else {return nil}
-        var value=mark;value.start=clamp(mark.start,to:size);value.end=clamp(mark.end,to:size)
+        guard [mark.start.x,mark.start.y,mark.end.x,mark.end.y,mark.lineWidth,mark.fontSize,mark.bend,size.width,size.height].allSatisfy({$0.isFinite}),size.width>0,size.height>0 else {return nil}
+        var value=mark;value.bend=min(1,max(-1,mark.bend));value.start=clamp(mark.start,to:size);value.end=clamp(mark.end,to:size)
         value.lineWidth=min(80,max(1,mark.lineWidth));value.fontSize=min(180,max(8,mark.fontSize));value.text=String(mark.text.prefix(1000))
         if value.tool == .text {return value.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? nil : value}
         if value.tool == .step {
@@ -149,7 +229,11 @@ enum AnnotationGeometry {
             value.stepNumber = min(9999, max(1, value.stepNumber))
             return value
         }
-        if value.tool == .arrow {return hypot(value.end.x-value.start.x,value.end.y-value.start.y)<2 ? nil : value}
+        if value.tool == .pen {
+            guard value.samples.count <= 4096, value.samples.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0 == clamp($0, to: size) }) else { return nil }
+            if value.samples.contains(where: { hypot($0.x-value.start.x, $0.y-value.start.y) >= 2 }) { return value }
+        }
+        if value.tool.isPath {return hypot(value.end.x-value.start.x,value.end.y-value.start.y)<2 ? nil : value}
         return value.rect.width>=1 && value.rect.height>=1 ? value : nil
     }
 }
@@ -163,14 +247,28 @@ enum AnnotationRenderer {
     static func render(image:CGImage,state:AnnotationState) throws -> CGImage {
         let p=state.effectivePadding
         guard p.isFinite,p>=0,p<=240 else {throw AnnotationRenderError(message:"The export padding is invalid.")}
-        let size = state.outputSize(for: CGSize(width: image.width, height: image.height))
+        let imageSize = CGSize(width: image.width, height: image.height)
+        let size = state.outputSize(for: imageSize)
+        guard state.exportScale.isFinite, state.exportScale > 0, size.width <= 100_000_000,
+              size.height <= 100_000_000 else { throw AnnotationRenderError(message: "Invalid export size.") }
         let width = Int(size.width), height = Int(size.height)
         guard width>0,height>0,Double(width)*Double(height)<=100_000_000,
               let context=CGContext(data:nil,width:width,height:height,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpace(name:CGColorSpace.sRGB)!,bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else {
             throw AnnotationRenderError(message:"This image is too large to export safely. Try a smaller screenshot.")
         }
-        context.translateBy(x:0,y:CGFloat(height));context.scaleBy(x:1,y:-1)
-        draw(image:image,state:state,in:context)
+        if state.exportScale != 1 {
+            // Apply redactions to the native grid before any resampling mixes adjacent pixels.
+            var native = state
+            native.exportScale = 1
+            let flat = try render(image: image, state: native)
+            context.interpolationQuality = .high
+            context.draw(flat, in: CGRect(origin: .zero, size: size))
+        } else {
+            context.translateBy(x:0,y:CGFloat(height));context.scaleBy(x:1,y:-1)
+            context.concatenate(state.orientation.transform(for: state.canvasSize(for: imageSize)))
+            let tiles = try AnnotationEffects(state.marks, imageSize: imageSize).render(image)
+            draw(image:image,state:state,in:context, tiles: tiles)
+        }
         guard let result=context.makeImage() else {throw AnnotationRenderError(message:"The edited image could not be rendered.")}
         return result
     }
@@ -183,10 +281,10 @@ enum AnnotationRenderer {
         return data as Data
     }
     /// The caller supplies top-left coordinates (flipped AppKit view or bitmap).
-    static func draw(image:CGImage,state:AnnotationState,in context:CGContext) {
+    static func draw(image:CGImage,state:AnnotationState,in context:CGContext, tiles: [UUID: CGImage] = [:]) {
         let p=state.effectivePadding;let size=CGSize(width:image.width,height:image.height)
         let crop = state.imageBounds(for: size)
-        let output = CGRect(origin: .zero, size: state.outputSize(for: size))
+        let output = CGRect(origin: .zero, size: state.canvasSize(for: size))
         let imageArea = CGRect(origin: CGPoint(x: p, y: p), size: crop.size)
         context.saveGState();defer {context.restoreGState()}
         context.setBlendMode(.normal);context.setAlpha(1)
@@ -200,7 +298,34 @@ enum AnnotationRenderer {
         context.translateBy(x: p - crop.minX, y: p - crop.minY)
         context.saveGState();context.translateBy(x:0,y:size.height);context.scaleBy(x:1,y:-1)
         context.interpolationQuality = .high;context.draw(image,in:CGRect(origin:.zero,size:size));context.restoreGState()
-        for mark in state.marks where mark.tool != .redact {if let safe=AnnotationGeometry.validated(mark,in:size) {draw(mark:safe,in:context)}}
+        for mark in state.marks where mark.tool.isEffect {
+            let rect = mark.rect.integral
+            context.saveGState()
+            if let tile = tiles[mark.id] {
+                context.interpolationQuality = mark.tool == .pixelate ? .none : .high
+                context.translateBy(x: rect.minX, y: rect.maxY)
+                context.scaleBy(x: 1, y: -1)
+                context.draw(tile, in: CGRect(origin: .zero, size: rect.size))
+            } else {
+                // Show a neutral cover while the editor prepares an updated tile.
+                context.setFillColor(CGColor(gray: 0.42, alpha: 1))
+                context.fill(rect)
+            }
+            context.restoreGState()
+        }
+        let spotlights = state.marks.filter { $0.tool == .spotlight && AnnotationGeometry.validated($0, in: size) != nil }
+        if !spotlights.isEmpty {
+            context.saveGState()
+            for mark in spotlights {
+                context.addRect(crop)
+                context.addRect(mark.rect)
+                context.clip(using: .evenOdd)
+            }
+            context.setFillColor(CGColor(gray: 0, alpha: 0.55))
+            context.fill(crop)
+            context.restoreGState()
+        }
+        for mark in state.marks where !mark.tool.isEffect && mark.tool != .spotlight && mark.tool != .redact {if let safe=AnnotationGeometry.validated(mark,in:size) {draw(mark:safe,in:context)}}
         for mark in state.marks where mark.tool == .redact {if let safe=AnnotationGeometry.validated(mark,in:size) {draw(mark:safe,in:context)}}
     }
     private static func draw(mark:AnnotationMark,in context:CGContext) {
@@ -209,15 +334,18 @@ enum AnnotationRenderer {
         context.setLineWidth(mark.lineWidth);context.setLineCap(.round);context.setLineJoin(.round)
         context.setStrokeColor(mark.color.cgColor());context.setFillColor(mark.color.cgColor())
         switch mark.tool {
-        case .arrow:
-            context.move(to:mark.start);context.addLine(to:mark.end);context.strokePath()
-            let angle=atan2(mark.end.y-mark.start.y,mark.end.x-mark.start.x)
-            let length=min(hypot(mark.end.x-mark.start.x,mark.end.y-mark.start.y)*0.45,max(12,mark.lineWidth*4))
-            context.move(to:CGPoint(x:mark.end.x-length*cos(angle - .pi/6),y:mark.end.y-length*sin(angle - .pi/6)))
-            context.addLine(to:mark.end)
-            context.addLine(to:CGPoint(x:mark.end.x-length*cos(angle + .pi/6),y:mark.end.y-length*sin(angle + .pi/6)));context.strokePath()
-        case .rectangle:context.stroke(mark.rect)
-        case .ellipse:context.strokeEllipse(in:mark.rect)
+        case .line, .pen, .arrow:
+            context.addPath(mark.path)
+            context.strokePath()
+            if mark.tool == .arrow {
+                context.addPath(mark.arrowHeads)
+                context.drawPath(using: mark.arrowStyle == .solid ? .fillStroke : .stroke)
+            }
+        case .rectangle:
+            if mark.filled { context.fill(mark.rect) } else { context.stroke(mark.rect) }
+        case .ellipse:
+            if mark.filled { context.fillEllipse(in: mark.rect) } else { context.strokeEllipse(in: mark.rect) }
+        case .blur, .pixelate, .spotlight: break // The shared mask combines all spotlight regions.
         case .highlight:
             context.setFillColor(mark.color.cgColor(alpha:0.32));context.fill(mark.rect)
         case .redact:
@@ -230,7 +358,7 @@ enum AnnotationRenderer {
             context.fillEllipse(in: AnnotationGeometry.bounds(of: mark))
             let label = String(mark.stepNumber)
             let fontSize = mark.fontSize * (label.count > 2 ? 0.35 : 0.54)
-            let foreground: AnnotationColor = [.yellow, .white].contains(mark.color) ? .ink : .white
+            let foreground: AnnotationColor = mark.color.contrastingText
             let line = AnnotationGeometry.textLine(label, size: fontSize, color: foreground)
             var ascent: CGFloat = 0, descent: CGFloat = 0
             let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
@@ -255,31 +383,32 @@ struct AnnotationViewport {
     let region: CGRect
     let padding: CGFloat
 
-    var scale: CGFloat { fit.width / (region.width + 2 * padding) }
+    var orientation = AnnotationOrientation()
+    private var canvasSize: CGSize {
+        CGSize(width: region.width + 2 * padding, height: region.height + 2 * padding)
+    }
+    var scale: CGFloat { fit.width / (orientation.swapsAxes ? canvasSize.height : canvasSize.width) }
+    var canvasToView: CGAffineTransform {
+        let sy = fit.height / (orientation.swapsAxes ? canvasSize.width : canvasSize.height)
+        return orientation.transform(for: canvasSize)
+            .concatenating(CGAffineTransform(a: scale, b: 0, c: 0, d: sy, tx: fit.minX, ty: fit.minY))
+    }
+    var sourceToView: CGAffineTransform {
+        CGAffineTransform(translationX: padding - region.minX, y: padding - region.minY).concatenating(canvasToView)
+    }
     var imageFrame: CGRect { viewRect(region) }
 
     func sourcePoint(_ point: CGPoint, clamped: Bool = false) -> CGPoint? {
         guard scale.isFinite, scale > 0, fit.height > 0 else { return nil }
-        let local = CGPoint(x: (point.x - fit.minX) / scale - padding,
-                            y: (point.y - fit.minY) / scale - padding)
-        guard local.x.isFinite, local.y.isFinite else { return nil }
-        if clamped {
-            let pixel = AnnotationGeometry.clamp(local, to: region.size)
-            return CGPoint(x: pixel.x + region.minX, y: pixel.y + region.minY)
-        }
-        guard local.x >= 0, local.y >= 0, local.x <= region.width, local.y <= region.height else { return nil }
-        return CGPoint(x: local.x + region.minX, y: local.y + region.minY)
+        let source = point.applying(sourceToView.inverted())
+        guard source.x.isFinite, source.y.isFinite else { return nil }
+        let bounded = CGPoint(x: min(region.maxX, max(region.minX, source.x)),
+                              y: min(region.maxY, max(region.minY, source.y)))
+        return clamped || bounded == source ? bounded : nil
     }
+    func viewPoint(_ pixel: CGPoint) -> CGPoint { pixel.applying(sourceToView) }
+    func viewRect(_ pixels: CGRect) -> CGRect { pixels.applying(sourceToView).standardized }
 
-    func viewPoint(_ pixel: CGPoint) -> CGPoint {
-        CGPoint(x: fit.minX + (pixel.x - region.minX + padding) * scale,
-                y: fit.minY + (pixel.y - region.minY + padding) * scale)
-    }
-
-    func viewRect(_ pixels: CGRect) -> CGRect {
-        CGRect(origin: viewPoint(pixels.origin),
-               size: CGSize(width: pixels.width * scale, height: pixels.height * scale))
-    }
 }
 
 enum AnnotationHandle: CaseIterable {
@@ -314,6 +443,10 @@ extension AnnotationGeometry {
 
     static func bounds(of mark: AnnotationMark) -> CGRect {
         switch mark.tool {
+        case .pen: return mark.sampleBounds
+        case .arrow, .line:
+            let box = mark.path.boundingBoxOfPath
+            return mark.tool == .arrow ? box.union(mark.arrowHeads.boundingBoxOfPath) : box
         case .text:
             let lines = textLines(mark)
             let width = lines.map { CGFloat(CTLineGetTypographicBounds($0, nil, nil, nil)) }.max() ?? 0
@@ -329,7 +462,7 @@ extension AnnotationGeometry {
     static func handles(for mark: AnnotationMark) -> [(AnnotationHandle, CGPoint)] {
         let box = bounds(of: mark)
         switch mark.tool {
-        case .arrow: return [(.arrowStart, mark.start), (.arrowEnd, mark.end)]
+        case .arrow, .line: return [(.arrowStart, mark.start), (.arrowEnd, mark.end)]
         case .text, .step: return [(.size, CGPoint(x: box.maxX, y: box.maxY))]
         default:
             return [(.topLeft, box.origin), (.topRight, CGPoint(x: box.maxX, y: box.minY)),
@@ -342,25 +475,25 @@ extension AnnotationGeometry {
         let slop = tolerance + (mark.tool.usesStroke ? mark.lineWidth / 2 : 0)
         guard box.insetBy(dx: -slop, dy: -slop).contains(point) else { return false }
         switch mark.tool {
-        case .arrow:
-            let dx = mark.end.x - mark.start.x, dy = mark.end.y - mark.start.y
-            let lengthSquared = dx * dx + dy * dy
-            guard lengthSquared > 0 else { return false }
-            let projection = min(1, max(0, ((point.x - mark.start.x) * dx + (point.y - mark.start.y) * dy) / lengthSquared))
-            return hypot(point.x - mark.start.x - projection * dx, point.y - mark.start.y - projection * dy) <= slop ||
-                hypot(point.x - mark.end.x, point.y - mark.end.y) <= max(slop, 12)
+        case .line, .pen, .arrow:
+            func touches(_ path: CGPath) -> Bool {
+                path.copy(strokingWithWidth: max(1, slop * 2), lineCap: .round, lineJoin: .round, miterLimit: 1).contains(point)
+            }
+            if touches(mark.path) { return true }
+            guard mark.tool == .arrow else { return false }
+            return touches(mark.arrowHeads) || (mark.arrowStyle == .solid && mark.arrowHeads.contains(point))
         case .rectangle:
-            return !box.insetBy(dx: slop, dy: slop).contains(point) || box.width <= 2 * slop || box.height <= 2 * slop
+            return mark.filled || !box.insetBy(dx: slop, dy: slop).contains(point) || box.width <= 2 * slop || box.height <= 2 * slop
         case .ellipse, .step:
             let distance = hypot((point.x - box.midX) / (box.width / 2), (point.y - box.midY) / (box.height / 2))
             let normalizedSlop = slop / (min(box.width, box.height) / 2)
-            return mark.tool == .step ? distance <= 1 + normalizedSlop : abs(distance - 1) <= normalizedSlop
+            return mark.tool == .step || mark.filled ? distance <= 1 + normalizedSlop : abs(distance - 1) <= normalizedSlop
         default: return true
         }
     }
 
     static func move(_ mark: AnnotationMark, by delta: CGSize, in size: CGSize) -> AnnotationMark {
-        let box = mark.rect
+        let box = mark.tool == .pen ? mark.sampleBounds : mark.rect
         let dx = min(size.width - box.maxX, max(-box.minX, delta.width))
         let dy = min(size.height - box.maxY, max(-box.minY, delta.height))
         var result = mark
@@ -368,6 +501,7 @@ extension AnnotationGeometry {
         result.start.y += dy
         result.end.x += dx
         result.end.y += dy
+        result.samples = mark.samples.map { CGPoint(x: $0.x + dx, y: $0.y + dy) }
         return result
     }
 
@@ -383,14 +517,66 @@ extension AnnotationGeometry {
             let ratio = ((point.x - anchor.x) * dx + (point.y - anchor.y) * dy) / max(1, dx * dx + dy * dy)
             result.fontSize = (mark.fontSize * ratio).rounded()
         case .topLeft, .topRight, .bottomLeft, .bottomRight:
-            let box = mark.rect
+            let box = mark.tool == .pen ? bounds(of: mark) : mark.rect
             let left = handle == .topLeft || handle == .bottomLeft
             let top = handle == .topLeft || handle == .topRight
             result.start = CGPoint(x: left ? min(point.x, box.maxX - 1) : box.minX,
                                    y: top ? min(point.y, box.maxY - 1) : box.minY)
             result.end = CGPoint(x: left ? box.maxX : max(point.x, box.minX + 1),
                                  y: top ? box.maxY : max(point.y, box.minY + 1))
+            if mark.tool == .pen {
+                let resized = result.rect
+                func remap(_ point: CGPoint) -> CGPoint {
+                    CGPoint(x: resized.minX + (point.x - box.minX) * resized.width / max(box.width, 0.001),
+                            y: resized.minY + (point.y - box.minY) * resized.height / max(box.height, 0.001))
+                }
+                result.start = remap(mark.start); result.end = remap(mark.end)
+                result.samples = mark.samples.map(remap)
+            }
         }
         return validated(result, in: size) ?? mark
+    }
+}
+
+extension AnnotationMark {
+    var sampleBounds: CGRect {
+        samples.reduce(rect) { $0.union(CGRect(origin: $1, size: .zero)) }
+    }
+
+    private var control: CGPoint {
+        CGPoint(x: (start.x + end.x) / 2 - (end.y - start.y) * bend,
+                y: (start.y + end.y) / 2 + (end.x - start.x) * bend)
+    }
+    var path: CGPath {
+        let path = CGMutablePath()
+        path.move(to: start)
+        if tool == .arrow && bend != 0 {
+            path.addQuadCurve(to: end, control: control)
+        } else if tool == .pen, !samples.isEmpty {
+            var previous = start
+            for sample in samples {
+                path.addQuadCurve(to: CGPoint(x: (sample.x + previous.x)/2, y: (sample.y + previous.y)/2),
+                                  control: previous)
+                previous = sample
+            }
+            path.addQuadCurve(to: end, control: previous)
+        } else {
+            path.addLine(to: end)
+        }
+        return path
+    }
+    var arrowHeads: CGPath {
+        let path = CGMutablePath()
+        let length = min(hypot(end.x - start.x, end.y - start.y) * 0.45, max(12, lineWidth * 4))
+        func head(at tip: CGPoint) {
+            let angle = atan2(tip.y - control.y, tip.x - control.x)
+            path.move(to: CGPoint(x: tip.x - length * cos(angle - .pi/6), y: tip.y - length * sin(angle - .pi/6)))
+            path.addLine(to: tip)
+            path.addLine(to: CGPoint(x: tip.x - length * cos(angle + .pi/6), y: tip.y - length * sin(angle + .pi/6)))
+            if arrowStyle == .solid { path.closeSubpath() }
+        }
+        head(at: end)
+        if arrowStyle == .double { head(at: start) }
+        return path
     }
 }

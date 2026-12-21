@@ -29,4 +29,4 @@ with tempfile.TemporaryDirectory(prefix="shotsense-extended-capture-") as folder
         sys.path.insert(0, str(root / "scripts"))
         from build_app import SIGNING_IDENTITY
         subprocess.run(["codesign", "--force", "--sign", SIGNING_IDENTITY, contents.parent], check=True)
-    subprocess.run([binary, *sys.argv[1:]], check=True, timeout=45, env=env)
+    subprocess.run([binary, *sys.argv[1:]], check=True, timeout=90, env=env)

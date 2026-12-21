@@ -64,6 +64,7 @@ def apply(store,path,approved_digest,ids=None):
         if target.name!=expected and not __import__('re').fullmatch(__import__('re').escape(stem)+r'_(?:[2-9]|[1-9][0-9]+)'+__import__('re').escape(source.suffix),target.name):raise ValueError('Target differs from approved naming convention')
     journals=[]
     for e in selected:
-        store.update(e['id'],hash=e['hash'],signature=e['signature'],app=e['app'],slug=e['slug'],category=e['category'])
-        journals.append(store.rename(store.row(e['id']),store.folder/e['new_name'],exact=True))
+        metadata = {key: e[key] for key in ('app', 'slug', 'category')}
+        journals.append(store.rename(store.row(e['id']), store.folder/e['new_name'], exact=True,
+                                     metadata=metadata, digest=e['hash'], signature_override=e['signature']))
     return journals

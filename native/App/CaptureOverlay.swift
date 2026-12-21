@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Quartz
 import QuartzCore
 import CoreImage
 import UniformTypeIdentifiers
@@ -32,6 +33,8 @@ struct CaptureOverlayPreferences: View {
         }
         Toggle("Open on the display under the pointer", isOn: $followPointer)
         Toggle("Dismiss after a successful drag", isOn: $closeAfterDrop)
+            .help("Hold Option when dropping to keep the preview.")
+        ExportFolderPreference()
     }
 }
 
@@ -81,30 +84,38 @@ struct OverlayLifetime {
 
 /// Snapshot bytes stay available to the receiver even after this preview closes or the watcher renames the file.
 enum CaptureOverlayDrag {
-    static func prepareFile(for snapshot: CaptureSnapshot, root: URL? = nil) throws -> URL {
-        let cache = root ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("ShotSense/Quick Access Drops", isDirectory: true)
-        let folder = cache.appendingPathComponent(snapshot.id.uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let url = folder.appendingPathComponent(filename(for: snapshot))
-        if FileManager.default.fileExists(atPath: url.path) {
-            guard try Data(contentsOf: url, options: .mappedIfSafe) == snapshot.pngData else {
-                throw BridgeError(message: "The prepared Quick Access file changed.")
-            }
-        } else {
-            try SnapshotExport.write(snapshot.pngData, to: url)
-        }
-        return url
+    static func prepareFile(for snapshot: CaptureSnapshot, root: URL? = nil) throws -> TemporaryCaptureAssets.Asset {
+        let store = root.map { TemporaryCaptureAssets(root: $0) } ?? .shared
+        let asset = try store.prepare(snapshot.pngData, filename: filename(for: snapshot))
+        if root == nil { Task { @MainActor in DropFileMaintenance.start() } }
+        return asset
     }
 
-    private static func filename(for snapshot: CaptureSnapshot) -> String {
+    /// A private drop file plus the lease that keeps cleanup away from it while a preview can still offer it.
+    /// Without the lease, the next capture's cleanup reclaims the file after the receiver grace period and
+    /// a visible preview silently falls back to a file promise that offers no file URL.
+    struct PreparedDrop: Sendable {
+        let asset: TemporaryCaptureAssets.Asset
+        let lease: TemporaryCaptureAssets.Lease
+    }
+
+    /// Reuses a still-valid drop file, or writes a fresh copy of the frozen PNG when cleanup reclaimed it.
+    /// Performs filesystem work; call off the main actor.
+    static func prepareDrop(for snapshot: CaptureSnapshot, reusing existing: TemporaryCaptureAssets.Asset? = nil,
+                            root: URL? = nil) throws -> PreparedDrop {
+        if let existing, let lease = existing.lease() { return PreparedDrop(asset: existing, lease: lease) }
+        let asset = try prepareFile(for: snapshot, root: root ?? existing?.store.root)
+        guard let lease = asset.lease() else { throw BridgeError(message: "ShotSense could not prepare a private drop file.") }
+        return PreparedDrop(asset: asset, lease: lease)
+    }
+
+    fileprivate static func filename(for snapshot: CaptureSnapshot) -> String {
         ((snapshot.filename as NSString).lastPathComponent as NSString).deletingPathExtension + ".png"
     }
 
-    @MainActor static func writer(for snapshot: CaptureSnapshot, file: URL?) -> NSPasteboardWriting {
+    @MainActor static func writer(for snapshot: CaptureSnapshot, file: TemporaryCaptureAssets.Lease? = nil) -> NSPasteboardWriting {
         // A prepared screenshot can be dragged as one ordinary local file, just like in Finder.
-        if let file, FileManager.default.isReadableFile(atPath: file.path) { return file as NSURL }
+        if let file { return file.url as NSURL }
         let source = FrozenPNGPromise(snapshot)
         let provider = PNGPromiseProvider(fileType: UTType.png.identifier, delegate: source)
         provider.userInfo = source // AppKit's delegate reference is weak.
@@ -152,8 +163,14 @@ private final class PreviewPanel: NSPanel {
 
 @MainActor final class CaptureOverlay: NSObject, ObservableObject, NSWindowDelegate {
     private struct Entry {
-        let snapshot: CaptureSnapshot
-        let file: URL?
+        /// Stable across rotations, which replace the snapshot and its ID.
+        var key = UUID()
+        var snapshot: CaptureSnapshot
+        /// Held for as long as the entry can be shown or restored, so the file outlives cleanup.
+        var drop: CaptureOverlayDrag.PreparedDrop?
+        /// The store a rebuilt drop file belongs in; nil means the shared store.
+        var dropRoot: URL?
+        var savedFile: URL?
     }
 
     static let shared = CaptureOverlay()
@@ -170,7 +187,12 @@ private final class PreviewPanel: NSPanel {
     private var suspendedVisible = false
     private var pressed = false
     private var dragging = false
+    private var activeDrag: TemporaryCaptureAssets.Lease?
+    private var preparingDrops = Set<UUID>()
+    private var rotations: [UUID: Task<Void, Never>] = [:]
     var hasActiveGesture: Bool { pressed || dragging }
+    /// Newest first; read-only view for diagnostics and fixtures.
+    var recentSnapshots: [CaptureSnapshot] { recent.map(\.snapshot) }
     private var presentationRevision = 0
     private(set) var lastPresentationMilliseconds: Double?
     private var enlarged: LargeCapturePanel?
@@ -190,15 +212,18 @@ private final class PreviewPanel: NSPanel {
         NotificationCenter.default.addObserver(self, selector: #selector(defaultsChanged), name: UserDefaults.didChangeNotification, object: nil)
     }
 
+    /// Pass `drop` from `CaptureOverlayDrag.prepareDrop` when available. A bare `dragFile` is leased off the main actor.
     func show(snapshot: CaptureSnapshot, on screen: NSScreen?, capturedAtUptime: TimeInterval?, visible: Bool = true,
-              dragFile: URL? = nil, annotate: @escaping (CaptureSnapshot) -> Void) {
+              dragFile: TemporaryCaptureAssets.Asset? = nil, drop: CaptureOverlayDrag.PreparedDrop? = nil,
+              annotate: @escaping (CaptureSnapshot) -> Void) {
         timeout?.cancel()
         if !suspendedVisible && (!panel.isVisible || panel.ignoresMouseEvents) { displayed.removeAll() }
         self.annotate = annotate
         suspendedVisible = false
         targetDisplay = screen?.shotDisplayID
         recent.removeAll { $0.snapshot.pinKey == snapshot.pinKey }
-        recent.insert(Entry(snapshot: snapshot, file: dragFile), at: 0)
+        recent.insert(Entry(snapshot: snapshot, drop: drop, dropRoot: drop?.asset.store.root ?? dragFile?.store.root), at: 0)
+        if drop == nil, let dragFile { ensureDrop(for: snapshot, reusing: dragFile) }
         var remainingBytes = 192 * 1024 * 1024
         recent = Array(recent.prefix(3).prefix { entry in
             let item = entry.snapshot
@@ -206,6 +231,7 @@ private final class PreviewPanel: NSPanel {
             return remainingBytes >= 0 || item.id == snapshot.id
         })
         displayed.formIntersection(recent.map { $0.snapshot.id })
+        rotations = rotations.filter { key, _ in recent.contains { $0.key == key } }
         if visible { displayed.insert(snapshot.id) }
         rebuild()
         canRestore = true
@@ -217,13 +243,120 @@ private final class PreviewPanel: NSPanel {
         }
     }
 
-    private func rebuild() {
-        stack.cards = recent.filter { displayed.contains($0.snapshot.id) }.map {
-            PreviewCard(snapshot: $0.snapshot, dragFile: $0.file, owner: self)
+    func didPublish(snapshotID: UUID, captureID: UUID, at url: URL) {
+        guard let index = recent.firstIndex(where: { $0.snapshot.id == snapshotID }),
+              let reference = (url as NSURL).fileReferenceURL(),
+              let file = (reference as NSURL).filePathURL else { return }
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        let key = "local.shotsense.capture"
+        let size = fgetxattr(fd, key, nil, 0, 0, 0)
+        guard size > 0, size <= 8192 else { return }
+        var data = Data(count: size)
+        let count = data.withUnsafeMutableBytes { fgetxattr(fd, key, $0.baseAddress, size, 0, 0) }
+        guard count == size,
+              let metadata = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              metadata["captureID"] as? String == captureID.uuidString else { return }
+        recent[index].savedFile = reference
+    }
+
+    fileprivate func revealURL(for snapshot: CaptureSnapshot) -> URL? {
+        guard let reference = recent.first(where: { $0.snapshot.id == snapshot.id })?.savedFile else { return nil }
+        return (reference as NSURL).filePathURL
+    }
+
+    fileprivate func save(_ snapshot: CaptureSnapshot, choose: Bool = false) {
+        let saved: (URL) -> Void = { [weak self] url in
+            guard let self, let index = recent.firstIndex(where: { $0.snapshot.id == snapshot.id }) else { return }
+            recent[index].savedFile = (url as NSURL).fileReferenceURL()
+        }
+        if choose { QuickActions.shared.saveCopy(snapshot: snapshot, didSave: saved) }
+        else { QuickActions.shared.export(snapshot: snapshot, didSave: saved) }
+    }
+
+    fileprivate func dismissAll() {
+        enlarged?.close()
+        displayed.removeAll()
+        recent.removeAll()
+        rotations.removeAll()
+        rebuild()
+        canRestore = false
+        suspendedVisible = false
+        hide()
+    }
+
+    /// Rotations of one preview run in order, each from the result of the previous one.
+    fileprivate func rotate(_ snapshot: CaptureSnapshot) {
+        guard let key = recent.first(where: { $0.snapshot.id == snapshot.id })?.key else { return }
+        let previous = rotations[key]
+        rotations[key] = Task { [weak self] in
+            await previous?.value
+            guard let self, let start = recent.first(where: { $0.key == key }) else { return }
+            let current = start.snapshot
+            do {
+                let rotated = try await Task.detached(priority: .userInitiated) { try current.rotatedRight() }.value
+                let root = start.dropRoot
+                let drop = await Task.detached(priority: .userInitiated) {
+                    try? CaptureOverlayDrag.prepareDrop(for: rotated, root: root)
+                }.value
+                guard let index = recent.firstIndex(where: { $0.key == key }), recent[index].snapshot.id == current.id else { return }
+                recent[index].snapshot = rotated
+                recent[index].drop = drop
+                if displayed.remove(current.id) != nil { displayed.insert(rotated.id) }
+                rebuild()
+                layoutChanged()
+            } catch { QuickActions.shared.present(error) }
         }
     }
 
-    fileprivate func enlarge(_ snapshot: CaptureSnapshot) {
+    /// An intact file for Quick Look, Open With or sharing, kept on the entry so repeated use reuses it.
+    fileprivate func preparedLease(for snapshot: CaptureSnapshot) async throws -> TemporaryCaptureAssets.Lease {
+        let entry = recent.first { $0.snapshot.id == snapshot.id }
+        if let lease = entry?.drop?.lease, lease.isIntact { return lease }
+        let root = entry?.dropRoot
+        let drop = try await Task.detached(priority: .userInitiated) {
+            try CaptureOverlayDrag.prepareDrop(for: snapshot, root: root)
+        }.value
+        if let index = recent.firstIndex(where: { $0.snapshot.id == snapshot.id }), recent[index].drop?.lease.isIntact != true {
+            recent[index].drop = drop
+        }
+        return drop.lease
+    }
+
+    private func rebuild() {
+        stack.cards = recent.filter { displayed.contains($0.snapshot.id) }.map {
+            PreviewCard(snapshot: $0.snapshot, owner: self)
+        }
+    }
+
+    /// Verify that the held path still names the prepared file before handing it to a receiver.
+    fileprivate func dropLease(for snapshot: CaptureSnapshot) -> TemporaryCaptureAssets.Lease? {
+        guard let index = recent.firstIndex(where: { $0.snapshot.id == snapshot.id }) else { return nil }
+        if let lease = recent[index].drop?.lease, lease.isIntact { return lease }
+        recent[index].drop = nil
+        ensureDrop(for: snapshot)
+        return nil
+    }
+
+    /// Re-creates a missing drop file in the background so the next drag offers a plain file again.
+    fileprivate func ensureDrop(for snapshot: CaptureSnapshot, reusing existing: TemporaryCaptureAssets.Asset? = nil) {
+        guard let entry = recent.first(where: { $0.snapshot.id == snapshot.id }), entry.drop?.lease.isIntact != true,
+              preparingDrops.insert(snapshot.id).inserted else { return }
+        let root = entry.dropRoot
+        Task { [weak self] in
+            let drop = await Task.detached(priority: .userInitiated) {
+                try? CaptureOverlayDrag.prepareDrop(for: snapshot, reusing: existing, root: root)
+            }.value
+            guard let self else { return }
+            preparingDrops.remove(snapshot.id)
+            guard let drop, let index = recent.firstIndex(where: { $0.snapshot.id == snapshot.id }),
+                  recent[index].drop?.lease.isIntact != true else { return }
+            recent[index].drop = drop
+        }
+    }
+
+    fileprivate func enlarge(_ snapshot: CaptureSnapshot, lease: TemporaryCaptureAssets.Lease? = nil) {
         guard let screen = panel.screen ?? NSScreen.main else { return }
         if enlarged?.isVisible == true { enlarged?.close(); return }
         let view = NSImageView()
@@ -244,7 +377,11 @@ private final class PreviewPanel: NSPanel {
             enlarged = preview
         }
         preview.title = snapshot.filename
-        preview.contentView = view
+        if let lease, let quickLook = QLPreviewView(frame: .zero, style: .normal) {
+            quickLook.previewItem = lease.url as NSURL
+            preview.contentView = quickLook
+            preview.lease = lease
+        } else { preview.contentView = view }
         let available = screen.visibleFrame.insetBy(dx: 40, dy: 40)
         let ratio = min(available.width / CGFloat(snapshot.image.width),
                         max(1, available.height - 30) / CGFloat(snapshot.image.height), 1)
@@ -325,11 +462,21 @@ private final class PreviewPanel: NSPanel {
     }
 
     func restore() {
-        guard let last = recent.first else { return }
-        suspendedVisible = false
-        displayed.insert(last.snapshot.id)
-        rebuild()
-        present(focused: true)
+        guard let entry = recent.first else { return }
+        let snapshot = entry.snapshot
+        Task { [weak self] in
+            let drop = await Task.detached(priority: .userInitiated) { () -> CaptureOverlayDrag.PreparedDrop? in
+                // A held lease already protects the file; otherwise re-verify or rewrite it.
+                if let held = entry.drop, held.lease.isIntact { return held }
+                return try? CaptureOverlayDrag.prepareDrop(for: snapshot, root: entry.dropRoot)
+            }.value
+            guard let self, recent.first?.snapshot.id == snapshot.id else { return }
+            if let drop { recent[0].drop = drop }
+            suspendedVisible = false
+            displayed.insert(snapshot.id)
+            rebuild()
+            present(focused: true)
+        }
     }
 
     fileprivate func hide(animate: Bool = true) {
@@ -341,19 +488,28 @@ private final class PreviewPanel: NSPanel {
             animateAlpha(to: 0) { [weak self] in
                 guard let self, self.presentationRevision == revision else { return }
                 self.panel.orderOut(nil)
+                self.releaseHiddenCards()
             }
         } else {
             panel.orderOut(nil)
+            releaseHiddenCards()
         }
     }
 
-    private func animateAlpha(to value: CGFloat, completion: (() -> Void)? = nil) {
+    /// Dismissed cards hold layer-backed copies of their pixels. `recent` keeps the snapshots for
+    /// Restore, which rebuilds the cards, so a hidden panel need not keep them.
+    private func releaseHiddenCards() {
+        guard displayed.isEmpty, !hasActiveGesture, !stack.cards.isEmpty else { return }
+        stack.cards = []
+    }
+
+    private func animateAlpha(to value: CGFloat, completion: (@MainActor @Sendable () -> Void)? = nil) {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.14
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = value
         } completionHandler: {
-            completion?()
+            Task { @MainActor in completion?() }
         }
     }
 
@@ -370,14 +526,21 @@ private final class PreviewPanel: NSPanel {
     }
     fileprivate func edit(_ snapshot: CaptureSnapshot) { dismiss(snapshot); annotate?(snapshot) }
     fileprivate func pin(_ snapshot: CaptureSnapshot) { QuickActions.shared.pin(snapshot: snapshot) }
-    fileprivate func copyImage(_ snapshot: CaptureSnapshot) { QuickActions.shared.copyImage(snapshot: snapshot); dismiss(snapshot) }
-    fileprivate func save(_ snapshot: CaptureSnapshot) { QuickActions.shared.saveCopy(snapshot: snapshot) }
+    fileprivate func copyImage(_ snapshot: CaptureSnapshot) {
+        if QuickActions.shared.copyImage(snapshot: snapshot) { dismiss(snapshot) }
+    }
     fileprivate func pressState(_ state: Bool) { pressed = state; scheduleDismissal() }
-    fileprivate func beginDrag() { pressed = false; dragging = true; scheduleDismissal() }
+    fileprivate func beginDrag(_ lease: TemporaryCaptureAssets.Lease?) {
+        activeDrag = lease
+        pressed = false
+        dragging = true
+        scheduleDismissal()
+    }
 
     fileprivate func endDrag(_ snapshot: CaptureSnapshot, operation: NSDragOperation) {
         dragging = false
-        if operation.contains(.copy), UserDefaults.standard.bool(forKey: "shotsense.overlay.closeAfterDrop") {
+        activeDrag = nil
+        if operation.contains(.copy), !NSEvent.modifierFlags.contains(.option), UserDefaults.standard.bool(forKey: "shotsense.overlay.closeAfterDrop") {
             dismiss(snapshot)
         } else {
             scheduleDismissal()
@@ -393,7 +556,7 @@ private final class PreviewPanel: NSPanel {
     fileprivate func scheduleDismissal() {
         timeout?.cancel()
         let held = !panel.isVisible || panel.ignoresMouseEvents || panel.isKeyWindow || hasActiveGesture ||
-            stack.cards.contains(where: \.hovered) || NSWorkspace.shared.isVoiceOverEnabled
+            stack.cards.contains { $0.hovered || $0.isSharing } || NSWorkspace.shared.isVoiceOverEnabled
         guard let interval = lifetime.update(seconds: dismissalSeconds, held: held, now: ProcessInfo.processInfo.systemUptime) else { return }
         timeout = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(interval)) } catch { return }
@@ -420,10 +583,12 @@ private final class PreviewPanel: NSPanel {
 }
 
 private final class LargeCapturePanel: NSPanel {
+    var lease: TemporaryCaptureAssets.Lease?
     override var canBecomeKey: Bool { true }
     override func close() {
         super.close()
         contentView = nil
+        lease = nil
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 49 || event.keyCode == 53 { close() }
@@ -431,9 +596,8 @@ private final class LargeCapturePanel: NSPanel {
     }
 }
 
-@MainActor private final class PreviewCard: NSView, NSDraggingSource {
+@MainActor private final class PreviewCard: NSView, NSDraggingSource, @MainActor NSSharingServicePickerDelegate {
     let snapshot: CaptureSnapshot
-    private let dragFile: URL?
     private weak var owner: CaptureOverlay?
     private let picture = NSImageView()
     private let scrim = NSImageView()
@@ -444,17 +608,18 @@ private final class LargeCapturePanel: NSPanel {
     private let editButton = PreviewActionButton()
     private let copyButton = PreviewActionButton()
     private let saveButton = PreviewActionButton()
-    private let enlargeButton = PreviewActionButton()
-    private var controls: [NSButton] { [editButton, pinButton, enlargeButton, closeButton, copyButton, saveButton] }
+    private let shareButton = PreviewActionButton()
+    private var sharingPicker: NSSharingServicePicker?
+    var isSharing: Bool { sharingPicker != nil }
+    private var controls: [NSButton] { [pinButton, closeButton, copyButton, saveButton, editButton, shareButton] }
     private var tracking: NSTrackingArea?
     private(set) var hovered = false
     private var down: NSPoint?
     private var showsControlsDuringPress = false
     private var swipeDistance: CGFloat = 0
 
-    init(snapshot: CaptureSnapshot, dragFile: URL?, owner: CaptureOverlay) {
+    init(snapshot: CaptureSnapshot, owner: CaptureOverlay) {
         self.snapshot = snapshot
-        self.dragFile = dragFile
         self.owner = owner
         super.init(frame: .zero)
         wantsLayer = true
@@ -479,10 +644,12 @@ private final class LargeCapturePanel: NSPanel {
         addSubview(tint)
         setUp(editButton, icon: "pencil", label: "Annotate", action: #selector(edit))
         setUp(pinButton, icon: "pin.fill", label: "Pin to Screen", action: #selector(pin))
-        setUp(enlargeButton, icon: "arrow.up.left.and.arrow.down.right", label: "Enlarge Preview (Space)", action: #selector(enlarge))
+        setUp(shareButton, icon: "square.and.arrow.up", label: "Share Screenshot", action: #selector(share))
         setUp(closeButton, icon: "xmark", label: "Close Preview", action: #selector(closePreview))
         setUp(copyButton, label: "Copy", action: #selector(copyShot))
         setUp(saveButton, label: "Save", action: #selector(saveShot))
+        copyButton.toolTip = "Copy image to paste into a conversation"
+        saveButton.toolTip = "Save a PNG to attach as a file"
         nextKeyView = controls.first
         for i in controls.indices { controls[i].nextKeyView = controls[(i + 1) % controls.count] }
         setAccessibilityElement(false)
@@ -500,13 +667,13 @@ private final class LargeCapturePanel: NSPanel {
         button.isBordered = false
         if let icon {
             button.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
-            button.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
+            button.symbolConfiguration = .init(pointSize: 12, weight: .semibold)
             button.imagePosition = .imageOnly
         } else {
             button.title = label
             button.imagePosition = .noImage
         }
-        button.font = .systemFont(ofSize: 12, weight: .medium)
+        button.font = .systemFont(ofSize: 14, weight: .medium)
         button.controlSize = .small
         button.toolTip = label
         button.setAccessibilityLabel(label)
@@ -548,17 +715,17 @@ private final class LargeCapturePanel: NSPanel {
         scrim.frame = bounds
         tint.frame = bounds
         let inset: CGFloat = 6
-        let cornerSize = min(22, max(0, (bounds.height - 2 * inset - 4) / 2))
+        let cornerSize = min(24, max(0, (bounds.height - 2 * inset - 4) / 2))
         let right = bounds.width - inset - cornerSize
         let top = bounds.height - inset - cornerSize
         pinButton.frame = CGRect(x: inset, y: top, width: cornerSize, height: cornerSize)
         closeButton.frame = CGRect(x: right, y: top, width: cornerSize, height: cornerSize)
         editButton.frame = CGRect(x: inset, y: inset, width: cornerSize, height: cornerSize)
-        enlargeButton.frame = CGRect(x: right, y: inset, width: cornerSize, height: cornerSize)
+        shareButton.frame = CGRect(x: right, y: inset, width: cornerSize, height: cornerSize)
 
         let gap: CGFloat = 8
-        let actionHeight = min(26, max(0, (bounds.height - 2 * inset - gap) / 2))
-        let actionWidth = min(58, max(0, bounds.width - 2 * (inset + cornerSize + 4)))
+        let actionHeight = min(31, max(0, (bounds.height - 2 * inset - gap) / 2))
+        let actionWidth = min(64, max(0, bounds.width - 2 * (inset + cornerSize + 4)))
         let centerX = bounds.midX - actionWidth / 2
         copyButton.frame = CGRect(x: centerX, y: bounds.midY + gap / 2, width: actionWidth, height: actionHeight)
         saveButton.frame = CGRect(x: centerX, y: bounds.midY - gap / 2 - actionHeight, width: actionWidth, height: actionHeight)
@@ -581,7 +748,7 @@ private final class LargeCapturePanel: NSPanel {
         let focused = window?.isKeyWindow == true &&
             (window?.firstResponder === self || controls.contains { window?.firstResponder === $0 })
         let accessible = NSWorkspace.shared.isVoiceOverEnabled || focused
-        let reveal = ((hovered || accessible) && owner?.hasActiveGesture != true) || showsControlsDuringPress
+        let reveal = ((hovered || accessible) && owner?.hasActiveGesture != true) || showsControlsDuringPress || isSharing
         if reveal { prepareHoverImage() }
         scrim.isHidden = !reveal
         tint.isHidden = !reveal
@@ -602,7 +769,7 @@ private final class LargeCapturePanel: NSPanel {
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 {
-            owner?.enlarge(snapshot)
+            quickLookPreview()
         } else {
             beginPress(with: event, onControl: false)
         }
@@ -611,6 +778,8 @@ private final class LargeCapturePanel: NSPanel {
     fileprivate func beginPress(with event: NSEvent, onControl: Bool) {
         down = event.locationInWindow
         showsControlsDuringPress = onControl
+        // A press usually precedes a drag; rebuild a reclaimed file before the pointer moves.
+        owner?.ensureDrop(for: snapshot)
         owner?.pressState(true)
         refresh()
     }
@@ -630,9 +799,10 @@ private final class LargeCapturePanel: NSPanel {
         guard let down, hypot(event.locationInWindow.x - down.x, event.locationInWindow.y - down.y) >= 3 else { return }
         self.down = nil
         showsControlsDuringPress = false
-        let item = NSDraggingItem(pasteboardWriter: CaptureOverlayDrag.writer(for: snapshot, file: dragFile))
+        let lease = owner?.dropLease(for: snapshot)
+        let item = NSDraggingItem(pasteboardWriter: CaptureOverlayDrag.writer(for: snapshot, file: lease))
         item.setDraggingFrame(picture.frame, contents: picture.image)
-        owner?.beginDrag()
+        owner?.beginDrag(lease)
         refresh()
         let session = beginDraggingSession(with: [item], event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = true
@@ -646,7 +816,7 @@ private final class LargeCapturePanel: NSPanel {
     override func cancelOperation(_ sender: Any?) { owner?.dismiss(snapshot) }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 49 && event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
-            owner?.enlarge(snapshot)
+            quickLookPreview()
         } else { super.keyDown(with: event) }
     }
     override func scrollWheel(with event: NSEvent) {
@@ -660,12 +830,104 @@ private final class LargeCapturePanel: NSPanel {
         if event.phase == .ended || event.phase == .cancelled { swipeDistance = 0 }
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func add(_ title: String, _ selector: Selector, to parent: NSMenu = menu) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
+            item.target = self
+            parent.addItem(item)
+            return item
+        }
+        let bytes = ByteCountFormatter.string(fromByteCount: Int64(snapshot.pngData.count), countStyle: .file)
+        let info = "\(snapshot.image.width) × \(snapshot.image.height) px · PNG · \(bytes)"
+        menu.addItem(withTitle: snapshot.filename, action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(withTitle: info, action: nil, keyEquivalent: "").isEnabled = false
+        menu.addItem(.separator())
+        _ = add("Quick Look", #selector(quickLookPreview))
+        _ = add("Annotate", #selector(edit))
+        _ = add("Rotate Right", #selector(rotatePreview))
+        _ = add("Pin to Screen", #selector(pin))
+        menu.addItem(.separator())
+        _ = add("Copy Image", #selector(copyShot))
+        _ = add("Save to Export Folder", #selector(saveShot))
+        _ = add("Save As…", #selector(saveAs))
+        add("Reveal in Finder", #selector(reveal)).isEnabled = owner?.revealURL(for: snapshot) != nil
+        let open = menu.addItem(withTitle: "Open With", action: nil, keyEquivalent: "")
+        let apps = NSWorkspace.shared.urlsForApplications(toOpen: UTType.png)
+        let choices = NSMenu()
+        for app in apps {
+            let title = FileManager.default.displayName(atPath: app.path)
+            add(title, #selector(openWith(_:)), to: choices).representedObject = app
+        }
+        open.submenu = choices
+        open.isEnabled = !apps.isEmpty
+        menu.addItem(.separator())
+        _ = add("Hide Previews", #selector(hidePreviews))
+        _ = add("Dismiss All Previews", #selector(dismissAll))
+        return menu
+    }
+
+    private func withFile(_ action: @escaping (TemporaryCaptureAssets.Lease) -> Void) {
+        guard let owner else { return }
+        Task { [snapshot] in
+            do { action(try await owner.preparedLease(for: snapshot)) }
+            catch { QuickActions.shared.present(error) }
+        }
+    }
+
+    @objc private func quickLookPreview() {
+        withFile { [weak owner, snapshot] lease in owner?.enlarge(snapshot, lease: lease) }
+    }
+    @objc private func rotatePreview() { owner?.rotate(snapshot) }
+    @objc private func hidePreviews() { owner?.hide() }
+    @objc private func dismissAll() { owner?.dismissAll() }
+    @objc private func saveAs() { owner?.save(snapshot, choose: true) }
+    @objc private func reveal() {
+        if let url = owner?.revealURL(for: snapshot) { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+    }
+    @objc private func openWith(_ sender: NSMenuItem) {
+        guard let app = sender.representedObject as? URL else { return }
+        withFile { lease in
+            NSWorkspace.shared.open([lease.url], withApplicationAt: app, configuration: .init()) { _, error in
+                withExtendedLifetime(lease) {}
+                if let error { Task { @MainActor in QuickActions.shared.present(error) } }
+            }
+        }
+    }
+
     @objc private func closePreview() { owner?.dismiss(snapshot) }
     @objc private func pin() { owner?.pin(snapshot) }
     @objc private func edit() { owner?.edit(snapshot) }
     @objc private func copyShot() { owner?.copyImage(snapshot) }
     @objc private func saveShot() { owner?.save(snapshot) }
-    @objc private func enlarge() { owner?.enlarge(snapshot) }
+    @objc private func share() {
+        guard sharingPicker == nil else { return }
+        // Services such as AirDrop and Mail expect a named file. The preview's leased drop file
+        // outlives the picker; fall back to PNG data only when no intact file is available.
+        let items: [Any]
+        if let lease = owner?.dropLease(for: snapshot) {
+            items = [lease.url]
+        } else {
+            let item = NSItemProvider()
+            item.registerDataRepresentation(for: .png, visibility: .all) { [data = snapshot.pngData] completion in
+                completion(data, nil)
+                return nil
+            }
+            item.suggestedName = CaptureOverlayDrag.filename(for: snapshot)
+            items = [item]
+        }
+        let picker = NSSharingServicePicker(items: items)
+        sharingPicker = picker
+        picker.delegate = self
+        refresh()
+        picker.show(relativeTo: shareButton.bounds, of: shareButton, preferredEdge: .minY)
+    }
+
+    func sharingServicePicker(_ sharingServicePicker: NSSharingServicePicker, didChoose service: NSSharingService?) {
+        sharingPicker = nil
+        refresh()
+    }
 }
 
 

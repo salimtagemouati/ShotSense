@@ -57,13 +57,13 @@ class Naming(unittest.TestCase):
     def test_ocr_timeout_never_falls_back(self):
         native=Native(DEFAULTS);native.call=lambda *a,**kw: (_ for _ in ()).throw(Retryable('ocr-timeout'))
         with self.assertRaisesRegex(Retryable,'ocr-timeout'):native.analyze(Path('/fixture'))
-    def test_no_evidence_model_failure_stays_pending(self):
+    def test_no_evidence_model_failure_preserves_ocr_with_generic_name(self):
         native=Native(DEFAULTS)
         def call(mode,*a,**kw):
             if mode=='ocr':return {'text':''}
             raise Retryable('image-failed')
         native.call=call
-        with self.assertRaises(Retryable):native.analyze(Path('/fixture'))
+        self.assertEqual(native.analyze(Path('/fixture'))['slug'],'visual-content')
     def test_hallucinated_model_subject_and_app_rejected(self):
         native=Native(DEFAULTS)
         native.call=lambda mode,*a,**kw: {'text':'Atlas migration milestones\nPostgreSQL configuration details'} if mode=='ocr' else {'app':'Safari','slug':'quantum physics tutorial','category':'Documents'}
@@ -105,7 +105,7 @@ class Retrieval(unittest.TestCase):
         self.assertTrue(eligible(new));self.assertEqual(capture_time(new,new.stat()),'2026-10-16T13:14:15')
     def test_journal_intent_contains_trace_before_rename(self):
         p,row=self.add();row=self.store.row(row['id'])
-        def before(source,target):
+        def before(source,target,**kwargs):
             entry=self.store.db.execute("SELECT * FROM journal WHERE status='intent'").fetchone()
             self.assertEqual(json.loads(entry['decision_trace'])['creation_app'],'TextEdit');raise OSError('fixture interruption')
         with patch('screenshot_manager.engine.exclusive_rename',side_effect=before),self.assertRaises(OSError):self.store.rename(row)

@@ -33,6 +33,8 @@ def prepare(config):
             store.baseline()
             # The private database moves with its empty folder in the atomic publish.
             store.set_setting('folder', settings['folder'])
+            key, _ = json.loads(store.setting('mutation_root'))
+            store.set_setting('mutation_root', json.dumps([key, settings['folder']]))
         finally:
             store.close()
         (candidate/'config.json').write_text(json.dumps(settings,indent=2))

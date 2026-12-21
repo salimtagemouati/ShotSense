@@ -52,17 +52,17 @@ import Foundation
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         try FileManager.default.moveItem(at: source, to: dir.appendingPathComponent("renamed.png"))
-        let writer = CaptureOverlayDrag.writer(for: snapshot, file: prepared)
+        let writer = CaptureOverlayDrag.writer(for: snapshot, file: prepared.lease())
         precondition(writer is NSURL, "A ready PNG must use the same native file writer as a Finder drag.")
         precondition(board.writeObjects([writer]))
         let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
-        precondition(urls == [prepared] && prepared != source)
-        let fileBytes = try Data(contentsOf: prepared)
+        precondition(urls == [prepared.url] && prepared.url != source)
+        let fileBytes = try Data(contentsOf: prepared.url)
         precondition(fileBytes == data)
         precondition(board.pasteboardItems?.count == 1)
 
-        try FileManager.default.removeItem(at: prepared)
-        let provider = CaptureOverlayDrag.writer(for: snapshot, file: prepared) as! NSFilePromiseProvider
+        try FileManager.default.removeItem(at: prepared.url)
+        let provider = CaptureOverlayDrag.writer(for: snapshot, file: prepared.lease()) as! NSFilePromiseProvider
         precondition(provider.writableTypes(for: board).contains(.png))
         precondition(!provider.writableTypes(for: board).contains(.fileURL))
         precondition((provider.pasteboardPropertyList(forType: .png) as? Data) == data)
@@ -77,6 +77,98 @@ import Foundation
         precondition(result != nil)
         delegate.filePromiseProvider(provider, writePromiseTo: source) { result = $0 }
         precondition(result != nil && !FileManager.default.fileExists(atPath: source.path))
-        print("PASS: \(frames) preview placement scenarios, stacked geometry, dismissal, one native file after rename, PNG and file promise fallback and original protection")
+        let assetRoot = dir.appendingPathComponent("bounded")
+        var store = TemporaryCaptureAssets(root: assetRoot)
+        store.byteLimit = data.count * 100
+        let now = Date()
+        let originals = try (0..<100).map { try store.prepare(data, filename: "fixture-\($0).png", now: now) }
+        precondition(Set(originals.map(\.url)).count == 100)
+        let permissions = try FileManager.default.attributesOfItem(atPath: originals[0].url.path)
+        precondition(permissions[.posixPermissions] as? Int == 0o600)
+        do {
+            _ = try store.prepare(data, filename: "overflow.png", now: now)
+            preconditionFailure("byte limit")
+        } catch is BridgeError {}
+        var lease = originals[0].lease()
+        precondition(lease?.url == originals[0].url)
+        let expired = now.addingTimeInterval(1200)
+        var reopened = TemporaryCaptureAssets(root: assetRoot)
+        reopened.grace = store.grace
+        try reopened.prune(now: expired)
+        precondition(FileManager.default.fileExists(atPath: originals[0].url.path))
+        precondition(!FileManager.default.fileExists(atPath: originals[1].url.path))
+        lease = nil
+        try reopened.prune(now: expired)
+        precondition(FileManager.default.fileExists(atPath: originals[0].url.path))
+        try reopened.prune(now: expired.addingTimeInterval(store.grace + 2))
+        precondition(!FileManager.default.fileExists(atPath: originals[0].url.path))
+        for sameName in [false, true] {
+            let disputed = try store.prepare(data, filename: "original.png")
+            try FileManager.default.moveItem(at: disputed.url, to: dir.appendingPathComponent(UUID().uuidString))
+            let substitute = disputed.url.deletingLastPathComponent()
+                .appendingPathComponent(sameName ? "original.png" : "different.png")
+            try data.write(to: substitute)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: substitute.path)
+            precondition(disputed.lease() == nil)
+            try reopened.prune(now: expired)
+            let preserved = try Data(contentsOf: substitute)
+            precondition(preserved == data, "cleanup must leave substituted files untouched")
+        }
+        let symlink = dir.appendingPathComponent("untrusted-drops")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: dir)
+        let blocked = TemporaryCaptureAssets(root: symlink)
+        do {
+            _ = try blocked.prepare(data, filename: "untrusted.png")
+            preconditionFailure("staging via symlink")
+        } catch is BridgeError {}
+        precondition(FileManager.default.fileExists(atPath: dir.appendingPathComponent("renamed.png").path))
+
+        // Regression: a preview left on screen past the receiver grace must still drag a plain file.
+        // Previously the next capture's cleanup reclaimed it and the drag fell back to a file promise
+        // with no file URL, which recipients can reject.
+        let visibleRoot = dir.appendingPathComponent("visible")
+        let unheld = try CaptureOverlayDrag.prepareFile(for: snapshot, root: visibleRoot)
+        var shown: CaptureOverlayDrag.PreparedDrop? = try CaptureOverlayDrag.prepareDrop(for: snapshot, root: visibleRoot)
+        let shownURL = shown!.asset.url
+        let later = Date().addingTimeInterval(11 * 60)
+        _ = try TemporaryCaptureAssets(root: visibleRoot).prepare(data, filename: "next.png", now: later)
+        precondition(!FileManager.default.fileExists(atPath: unheld.url.path), "an unheld file still expires after grace")
+        precondition(shown!.lease.isIntact, "a held preview file survives the next capture's cleanup")
+        let laterWriter = CaptureOverlayDrag.writer(for: snapshot, file: shown!.lease)
+        precondition(laterWriter is NSURL, "a long-visible preview still drags a plain file")
+        let laterBoard = NSPasteboard.withUniqueName()
+        defer { laterBoard.releaseGlobally() }
+        laterBoard.clearContents()
+        precondition(laterBoard.writeObjects([laterWriter]))
+        let offered = laterBoard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        precondition(offered == [shownURL])
+        let offeredBytes = try Data(contentsOf: shownURL)
+        precondition(offeredBytes == data && CGImageSourceCreateWithData(offeredBytes as CFData, nil)
+            .flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }?.width == image.width, "the offered file is a decodable PNG")
+        // Reuse keeps the same file; once the preview releases it, the receiver grace restarts from release.
+        var reused: CaptureOverlayDrag.PreparedDrop? = try CaptureOverlayDrag.prepareDrop(for: snapshot, reusing: shown!.asset)
+        precondition(reused?.asset.url == shownURL)
+        shown = nil
+        reused = nil
+        let afterRelease = TemporaryCaptureAssets(root: visibleRoot)
+        let retained = try afterRelease.prune(now: later)
+        precondition(retained >= 1 && FileManager.default.fileExists(atPath: shownURL.path), "released file keeps a receiver grace period")
+        try afterRelease.prune(now: later.addingTimeInterval(afterRelease.grace + 2))
+        precondition(!FileManager.default.fileExists(atPath: shownURL.path), "released file is reclaimed after grace")
+        // An externally removed file is detected and rebuilt from the frozen PNG, never offered stale.
+        let removable = try CaptureOverlayDrag.prepareDrop(for: snapshot, root: visibleRoot)
+        try FileManager.default.removeItem(at: removable.asset.url)
+        precondition(!removable.lease.isIntact)
+        let rebuilt = try CaptureOverlayDrag.prepareDrop(for: snapshot, reusing: removable.asset)
+        precondition(rebuilt.asset.url != removable.asset.url && rebuilt.lease.isIntact)
+        let rebuiltBytes = try Data(contentsOf: rebuilt.asset.url)
+        precondition(rebuiltBytes == data)
+        // An empty store reports nothing retained, which lets periodic maintenance stop.
+        let empty = TemporaryCaptureAssets(root: dir.appendingPathComponent("empty-store"))
+        let before = try empty.prune()
+        _ = try empty.prepare(data, filename: "kept.png")
+        let after = try empty.prune()
+        precondition(before == 0 && after == 1)
+        print("PASS: \(frames) preview placement scenarios, stacked geometry, dismissal, one native file after rename, PNG and file promise fallback original protection, 100 private assets with storage bounds and receiver grace, held preview files that survive cleanup or rebuild, and retained-entry counts for idle maintenance")
     }
 }

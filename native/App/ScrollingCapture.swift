@@ -131,9 +131,17 @@ actor ScrollStitcher {
     }
 }
 
+/// macOS 27.3 renamed the Privacy & Security pane that grants event posting
+/// from Accessibility to System & App Protection Override.
+var postEventSettingName: String {
+    ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0))
+        ? "System & App Protection Override" : "Accessibility"
+}
+
 @MainActor
 enum ScrollingCapture {
-    static func run(selection: NativeSelection, sourceApp: String? = nil) async throws -> NativeCaptureFrame {
+    static func run(selection: NativeSelection, sourceApp: String? = nil,
+                    excluding dismissedPanels: Set<CGWindowID> = []) async throws -> NativeCaptureFrame {
         let capturedAt = Date()
         let front = NSWorkspace.shared.frontmostApplication
         let app = sourceApp ?? (front?.processIdentifier != getpid() ? front?.localizedName : nil)
@@ -144,7 +152,7 @@ enum ScrollingCapture {
         controls.show(on: screen, avoiding: selection)
         defer { controls.close() }
 
-        let source = try await ScreenCaptureSource.resolve(selection)
+        let source = try await ScreenCaptureSource.resolve(selection, excluding: dismissedPanels)
         let stitcher = ScrollStitcher()
         let target = source.globalCenter
         let window = windowAt(target)
@@ -155,7 +163,9 @@ enum ScrollingCapture {
             if automatic {
                 automatic = false
             } else if !CGPreflightPostEventAccess() {
-                controls.update(status: "", detail: "Enable Accessibility for auto-scroll, or scroll manually.")
+                // Registers ShotSense in the settings list; the user still decides there.
+                _ = CGRequestPostEventAccess()
+                controls.update(status: "", detail: "Allow ShotSense in \(postEventSettingName) for auto-scroll, or scroll manually.")
                 return
             } else if window == nil || windowAt(target) != window {
                 controls.update(status: "", detail: "Auto-scroll needs the original window under the selected area.")

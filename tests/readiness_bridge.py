@@ -18,6 +18,8 @@ from screenshot_manager import library
 
 
 def fixture(base):
+    # Match the resolved bundle path used by the signed QA app, including /var on macOS.
+    base = base.resolve()
     base.mkdir(parents=True, exist_ok=False)
     folder = base / 'Screenshots'
     folder.mkdir()

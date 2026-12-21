@@ -15,6 +15,7 @@ def system(path):
 
 run('codesign','--verify','--deep','--strict','-R',f'=identifier "{identifier}" and anchor apple generic and certificate leaf[subject.OU] = "{team}"',app)
 binaries = []
+deployment = {}
 deps = set()
 for path in sorted(app.rglob('*')):
     if path.is_symlink():
@@ -34,11 +35,20 @@ for path in sorted(app.rglob('*')):
         deps.add(dep)
     lines=run('otool','-l',path).splitlines()
     for i,line in enumerate(lines):
+        if line.strip() in ('cmd LC_BUILD_VERSION','cmd LC_VERSION_MIN_MACOSX'):
+            fields = dict(part for line_field in lines[i+1:i+6]
+                          if len(part:=line_field.strip().split(maxsplit=1))==2)
+            minimum = fields.get('minos',fields.get('version'))
+            platform = fields.get('platform','1')
+            assert platform in ('1','MACOS','macos') and minimum, (path,fields)
+            assert tuple(map(int,minimum.split('.'))) <= (27,0,0), (path,minimum)
+            deployment[str(path.relative_to(app))] = minimum
         if line.strip()=='cmd LC_RPATH':
             rpath=lines[i+2].strip().removeprefix('path ').split(' (offset')[0]
             assert rpath.startswith('@') or system(rpath), (path,rpath)
 info=plistlib.loads((app/'Contents/Info.plist').read_bytes())
 assert 'ShotSensePython' not in info and 'ShotSensePreviewConfig' not in info
-print(json.dumps(dict(identifier=identifier,team=team,binaries=binaries,dependencies=sorted(deps),
+assert len(deployment) == len(binaries), 'Missing deployment target for an embedded Mach-O'
+print(json.dumps(dict(deployment_targets=deployment,identifier=identifier,team=team,binaries=binaries,dependencies=sorted(deps),
     designated_requirement=run('codesign','-d','-r-',app).split('designated => ')[1].strip(),
     embedded_profiles=len(list(app.rglob('embedded.provisionprofile')))),indent=2))

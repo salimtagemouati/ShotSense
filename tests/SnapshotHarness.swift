@@ -11,6 +11,9 @@ struct Capture {
     let identity: String
     let signature: String
     let available: Bool
+    var file_revision: String? = nil
+    var root_identity: String? = nil
+    var root_path: String? = nil
 }
 struct BridgeError: LocalizedError {
     let message: String
@@ -27,7 +30,17 @@ func item(_ path: URL, available: Bool = true, actual: URL? = nil) throws -> Cap
     let birth = Int64((Double(info.st_birthtimespec.tv_sec) + Double(info.st_birthtimespec.tv_nsec) / 1e9) * 1e9)
     let identity = "\(info.st_dev):\(info.st_ino):\(birth)"
     let signature = "[\(info.st_size),\(Int64(info.st_mtimespec.tv_sec)*1_000_000_000+Int64(info.st_mtimespec.tv_nsec))]"
-    return Capture(filename: path.lastPathComponent, current_path: path.path, identity: identity, signature: signature, available: available)
+    let parent = path.deletingLastPathComponent()
+    var directory = stat()
+    guard lstat(parent.path, &directory) == 0 else { throw HarnessError.assertion("root stat") }
+    let rootBirth = Int64((Double(directory.st_birthtimespec.tv_sec) + Double(directory.st_birthtimespec.tv_nsec) / 1e9) * 1e9)
+    let rootIdentity = "\(directory.st_dev):\(directory.st_ino):\(rootBirth)"
+    let change = String(Int64(info.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(info.st_ctimespec.tv_nsec))
+    let resolved = realpath(parent.path,nil)!
+    defer { free(resolved) }
+    return Capture(filename: path.lastPathComponent, current_path: path.path, identity: identity,
+                   signature: signature, available: available, file_revision: change,
+                   root_identity: rootIdentity, root_path: String(cString: resolved))
 }
 func png(red: CGFloat = 0.1) throws -> Data {
     guard let context = CGContext(data: nil, width: 160, height: 90, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw HarnessError.assertion("context") }
@@ -74,7 +87,7 @@ func png(red: CGFloat = 0.1) throws -> Data {
         try check(try Data(contentsOf: exported) == snapshot.pngData, "export is complete PNG")
         try check(getxattr(exported.path, "com.apple.metadata:kMDItemIsScreenCapture", nil, 0, 0, 0) < 0, "export has no screenshot marker")
         do { try SnapshotExport.write(Data([1]), to: exported); throw HarnessError.assertion("existing export overwritten") }
-        catch is BridgeError {}
+        catch SnapshotExport.Failure.exists {}
         try check(try Data(contentsOf: exported) == snapshot.pngData, "overwrite refused without mutation")
         do { try SnapshotExport.write(snapshot.pngData, to: original, protecting: original); throw HarnessError.assertion("source overwritten") }
         catch is BridgeError {}
@@ -127,7 +140,7 @@ func png(red: CGFloat = 0.1) throws -> Data {
         let linkTarget = folder.appendingPathComponent("export-link.png")
         try FileManager.default.createSymbolicLink(at: linkTarget, withDestinationURL: folder.appendingPathComponent("absent.png"))
         do { try SnapshotExport.write(snapshot.pngData, to: linkTarget); throw HarnessError.assertion("dangling symlink replaced") }
-        catch is BridgeError {}
+        catch SnapshotExport.Failure.exists {}
         let raceTarget = folder.appendingPathComponent("concurrent.png")
         let wins = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
             for _ in 0..<8 { group.addTask { (try? SnapshotExport.write(snapshot.pngData, to: raceTarget)) != nil } }

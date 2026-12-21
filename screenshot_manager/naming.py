@@ -5,6 +5,7 @@ import string
 from datetime import datetime
 from pathlib import Path
 
+REDACTION_VERSION = 1
 CATEGORIES = {'Development','AI','macOS','Work','Career','Documents','Personal','Other'}
 NATIVE = re.compile(r"^(?:Screenshot|Screen Shot|Capture d['’]écran) (\d{4}-\d{2}-\d{2}) (?:at|à) (\d{1,2})[.:](\d{2})[.:](\d{2})(?:\s?(AM|PM))?(?: \(\d+\))?\.png$", re.I)
 DENIED = {'password','passwd','secret','token','credential','credentials','apikey','api_key','authorization','bearer','privatekey','private_key','sk','sessionid'}

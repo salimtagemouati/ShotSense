@@ -1,13 +1,36 @@
 import AppKit
 import ScreenCaptureKit
+import SwiftUI
 
 // Compiled only into a disposable copy of the application by readiness_ui.py.
 @MainActor enum ReadinessProbe {
     static var started = false
+    static var menuReadyAt: TimeInterval?
+    #if HARDENING_QA
+    nonisolated static var assetStore: TemporaryCaptureAssets {
+        let index = CommandLine.arguments.firstIndex(of: "--measure")!
+        let output = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+        return TemporaryCaptureAssets(root: output.appendingPathComponent("drop-assets"))
+    }
+    #endif
+    private static var fixtureWindow: NSWindow?
+    static func ensureWindow() {
+        Task {
+            try? await Task.sleep(for: .milliseconds(700))
+            if started { return }
+            let window = NSWindow(contentRect: CGRect(x: 100,y: 100,width: 1180,height: 760),
+                                  styleMask: [.titled,.closable,.resizable],backing: .buffered,defer: false)
+            window.contentView = NSHostingView(rootView: LibraryView(model: .shared)
+                .onAppear { ReadinessProbe.start(.shared) })
+            fixtureWindow = window
+            window.orderFrontRegardless()
+        }
+    }
     static func start(_ model: LibraryModel) {
         guard !started, let index = CommandLine.arguments.firstIndex(of: "--measure") else { return }
         started = true
         let output = URL(fileURLWithPath: CommandLine.arguments[index + 1])
+        let firstView = ProcessInfo.processInfo.systemUptime
         Task {
             var evidence: [String: Any] = [:]
             func mark(_ phase: String) throws {
@@ -23,6 +46,18 @@ import ScreenCaptureKit
                     try await Task.sleep(for: .milliseconds(100))
                 }
                 try require(model.total == 2000 && model.fixtureWorkerRunning, "Synthetic library or worker unavailable")
+                let ready = ProcessInfo.processInfo.systemUptime
+                if let start = try? Double(String(contentsOf: output.appendingPathComponent("launch"), encoding: .utf8)) {
+                    evidence["library_ready_ms"] = (ready - start) * 1000
+                    evidence["first_window_ms"] = (firstView - start) * 1000
+                    if let menuReadyAt { evidence["menu_ready_ms"] = (menuReadyAt - start) * 1000 }
+                }
+                if CommandLine.arguments.contains("--launch-only") {
+                    try JSONSerialization.data(withJSONObject: evidence).write(to: output.appendingPathComponent("evidence.json"))
+                    try mark("stop")
+                    NSApp.terminate(nil)
+                    return
+                }
                 try mark("idle")
                 try await Task.sleep(for: .seconds(5))
                 try mark("scroll")
@@ -57,7 +92,7 @@ import ScreenCaptureKit
                 try mark("annotation")
                 await model.edit(images[0])
                 guard let editor = model.editingSession else { throw BridgeError(message: model.error ?? "Editor missing") }
-                editor.addAtCenter()
+                editor.addAtCenter(.arrow)
                 let snapshot = editor.snapshot, state = editor.document.state
                 let png = try await Task.detached { try AnnotationEditorModel.flattened(snapshot, state: state).pngData.count }.value
                 evidence["annotated_png_bytes"] = png
@@ -66,33 +101,46 @@ import ScreenCaptureKit
                 editor.document.undo()
                 AppLifecycle.shared.close(editor)
                 try await Task.sleep(for: .milliseconds(450))
-                try mark("window_capture")
-                let board = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 800, height: 500),
-                                     styleMask: [.borderless], backing: .buffered, defer: false)
-                board.isReleasedWhenClosed = false
-                board.backgroundColor = .systemGreen
-                board.orderFrontRegardless()
-                defer { board.orderOut(nil) }
-                let allowed = CGPreflightScreenCaptureAccess()
-                evidence["screen_preflight"] = allowed
-                try require(allowed, "No current ScreenCapture grant")
-                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
-                guard let window = content.windows.first(where: { $0.windowID == CGWindowID(board.windowNumber) }) else { throw BridgeError(message: "Fixture window unavailable") }
-                let filter = SCContentFilter(desktopIndependentWindow: window)
-                let config = SCScreenshotConfiguration()
-                config.width = 1600
-                config.height = 1000
-                config.ignoreShadows = true
-                config.showsCursor = false
-                config.dynamicRange = .sdr
-                for _ in 0..<5 {
-                    let result = try await SCScreenshotManager.captureScreenshot(contentFilter: filter, configuration: config)
-                    guard let image = result.sdrImage else { throw BridgeError(message: "Empty capture") }
-                    let frame = NativeCaptureFrame(image: image, capturedAt: Date(), completedAt: 0, selectionCompletedAt: 0,
-                        displayID: CGMainDisplayID(), sourceApp: "Fixture", attribution: "verified-window-owner", mode: .window)
-                    evidence["capture_png_bytes"] = try await frame.snapshot().pngData.count
-                    try await Task.sleep(for: .milliseconds(150))
+                try mark("capture_preview")
+                evidence["screen_preflight"] = CGPreflightScreenCaptureAccess()
+                let drawing = CGContext(data: nil, width: 1600, height: 1000, bitsPerComponent: 8,
+                    bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                var previewTimes: [Double] = []
+                let dropRoot = output.appendingPathComponent("drop-assets")
+                let arguments = CommandLine.arguments
+                let cycles = arguments.firstIndex(of: "--preview-cycles").flatMap { Int(arguments[$0 + 1]) } ?? 8
+                for cycle in 0..<cycles {
+                    drawing.setFillColor(CGColor(red: CGFloat(cycle) / CGFloat(cycles), green: 0.4, blue: 0.6, alpha: 1))
+                    drawing.fill(CGRect(x: 0, y: 0, width: 1600, height: 1000))
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let frame = NativeCaptureFrame(image: drawing.makeImage()!, capturedAt: .now, completedAt: start,
+                        selectionCompletedAt: start, displayID: CGMainDisplayID(), sourceApp: "Fixture",
+                        attribution: "verified-window-owner", mode: .window)
+                    let shot = try await frame.snapshot()
+                    let file = try await Task.detached {
+                        try CaptureOverlayDrag.prepareFile(for: shot, root: dropRoot)
+                    }.value
+                    CaptureOverlay.shared.show(snapshot: shot, on: NSScreen.main, capturedAtUptime: start, dragFile: file) { _ in }
+                    if let latency = CaptureOverlay.shared.lastPresentationMilliseconds { previewTimes.append(latency) }
+                    if cycle % 2 == 0 {
+                        let board = NSPasteboard.withUniqueName()
+                        let promise = CaptureOverlayDrag.writer(for: shot, file: nil)
+                        try require(board.writeObjects([promise]), "Drag representations unavailable")
+                        board.releaseGlobally()
+                    }
+                    try await Task.sleep(for: .milliseconds(120))
+                    CaptureOverlay.shared.suspendForCapture()
                 }
+                evidence["synthetic_capture_to_preview_ms"] = previewTimes
+                let files = FileManager.default.enumerator(at: dropRoot, includingPropertiesForKeys: [.fileSizeKey])
+                evidence["drop_asset_bytes"] = ((files?.allObjects as? [URL]) ?? []).reduce(0) { total, file in
+                    total + ((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+                }
+                try mark("post_cycle_idle")
+                let soak = arguments.firstIndex(of: "--soak-seconds").flatMap { Int(arguments[$0 + 1]) } ?? 5
+                try await Task.sleep(for: .seconds(soak))
+                evidence["post_cycle_seconds"] = soak
                 try mark("refresh_latency")
                 var refreshTimes: [Double] = []
                 for _ in 0..<13 {
@@ -102,6 +150,25 @@ import ScreenCaptureKit
                     refreshTimes.append(((ProcessInfo.processInfo.systemUptime-start)*100000).rounded()/100)
                 }
                 evidence["native_refresh_ms"] = refreshTimes
+                var searches: [Task<Void,Never>] = []
+                for index in 0..<20 {
+                    model.query = index == 19 ? "Atlas" : "unmatched-\(index)"
+                    searches.append(Task { await model.refresh() })
+                    await Task.yield()
+                }
+                for search in searches { await search.value }
+                try await Task.sleep(for: .milliseconds(400))
+                try require(model.query == "Atlas" && model.total == 2000 && !model.loading && model.error == nil,
+                            "The latest search did not own the visible result")
+                evidence["latest_wins_queries"] = searches.count
+                model.query = "unmatched-paging"
+                await model.refresh(more: true)
+                try require(model.total == 2000 && model.items.count == 100 && !model.loading,
+                            "Load More ran against a filter whose first page had not loaded")
+                await model.refresh()
+                try require(model.total == 0 && model.items.isEmpty && !model.loading,
+                            "The replacement filter did not publish its first page")
+                evidence["stale_pagination_blocked"] = true
             } catch { evidence["failure"] = error.localizedDescription }
             try? JSONSerialization.data(withJSONObject: evidence, options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("evidence.json"))
             try? mark("stop")
