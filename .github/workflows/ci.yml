@@ -1,0 +1,17 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python3 -m compileall -q screenshot_manager scripts tests
+      - run: python3 -m py_compile screenshots
+      - run: swiftc -O -parse-as-library native/Helper.swift -o native/screenshot-helper
+      - run: codesign --force --sign - native/screenshot-helper
+      - run: python3 -m unittest discover -s tests

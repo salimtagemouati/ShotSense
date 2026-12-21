@@ -1,7 +1,7 @@
 {
-  "folder": "/Users/salim/Pictures/Screenshots",
-  "state_dir": "/Users/salim/Library/Application Support/ScreenshotManager/state",
-  "helper": "/Users/salim/Library/Application Support/ScreenshotManager/app/native/screenshot-helper",
+  "folder": "~/Pictures/Screenshots",
+  "state_dir": "~/Library/Application Support/ScreenshotManager/state",
+  "helper": "~/Library/Application Support/ScreenshotManager/app/native/screenshot-helper",
   "grace_seconds": 5,
   "stable_seconds": 0.75,
   "ocr_timeout": 150,
